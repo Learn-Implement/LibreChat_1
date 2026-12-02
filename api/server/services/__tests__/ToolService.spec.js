@@ -3562,6 +3562,7 @@ describe('ToolService - Action Capability Gating', () => {
         authHeaders: expect.any(Function),
         baseUrl: 'http://attached-code.test/v1',
         workspaceId: 'project-a',
+        defaultCanExecute: true,
         onLaneGit: mockLaneGitRecorder,
         gitIdentity: { name: 'LibreChat Agent', email: 'agent@example.com' },
         maxTimeoutMs: 65_000,
@@ -4767,6 +4768,49 @@ describe('ToolService - Action Capability Gating', () => {
 
       expect(mockCreateActionTool).toHaveBeenCalledTimes(2);
       expectBothActionsResolved(mockCreateActionTool.mock.calls);
+    });
+
+    it('loadAgentTools starts every action domain check before any resolves and keeps tool order', async () => {
+      mockLoadActionSets.mockResolvedValue([actionA, actionB]);
+      const releases = [];
+      mockDomainParser.mockImplementation(
+        () => new Promise((resolve) => releases.push(() => resolve(ENCODED_DOMAIN))),
+      );
+      const capabilities = [AgentCapabilities.tools, AgentCapabilities.actions];
+      const req = createMockReq(capabilities);
+      mockGetEndpointsConfig.mockResolvedValue(createEndpointsConfig(capabilities));
+
+      const pending = loadAgentTools({
+        req,
+        res: {},
+        agent: { id: 'agent_collision', tools: [toolNameA, toolNameB] },
+        definitionsOnly: false,
+      });
+      await new Promise((resolve) => setImmediate(resolve));
+      expect(mockDomainParser).toHaveBeenCalledTimes(2);
+      releases.forEach((release) => release());
+      await pending;
+
+      expect(mockCreateActionTool).toHaveBeenCalledTimes(2);
+      expectBothActionsResolved(mockCreateActionTool.mock.calls);
+    });
+
+    it('loadAgentTools rejects when an action domain check throws', async () => {
+      mockLoadActionSets.mockResolvedValue([actionA, actionB]);
+      mockDomainParser.mockRejectedValue(new Error('dns failure'));
+      const capabilities = [AgentCapabilities.tools, AgentCapabilities.actions];
+      const req = createMockReq(capabilities);
+      mockGetEndpointsConfig.mockResolvedValue(createEndpointsConfig(capabilities));
+
+      await expect(
+        loadAgentTools({
+          req,
+          res: {},
+          agent: { id: 'agent_collision', tools: [toolNameA, toolNameB] },
+          definitionsOnly: false,
+        }),
+      ).rejects.toThrow('dns failure');
+      expect(mockCreateActionTool).not.toHaveBeenCalled();
     });
 
     it('loadAgentTools is order-invariant for two actions sharing a hostname', async () => {

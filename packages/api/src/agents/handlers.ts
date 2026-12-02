@@ -53,10 +53,11 @@ import type {
   BackgroundToolWakeupRegistration,
   PendingBackgroundCompletionControls,
 } from './backgroundCompletion';
-import type { ScheduleMCPExecution } from '~/schedules/authorization/execution';
 import type { SkillFileRecord, PrimeSkillFilesResult } from './skillFiles';
+import type { RunGrantExecution } from '~/agents/authority/execution';
 import type { InterruptibleToolBatchRequest } from './steering/tools';
 import type { ToolExecutionIdentity } from '~/telemetry/tools';
+import type { RunContext } from '~/agents/authority/trigger';
 import type { ArtifactDeliveryFailure } from '~/files/code';
 import type { BackgroundToolResultState } from './harvest';
 import type { SandboxTextReader } from '~/files/code/text';
@@ -101,6 +102,7 @@ import {
   CREATE_FILE_TOOL_NAME,
   EDIT_FILE_TOOL_NAME,
   HOST_FILE_AUTHORING_ARTIFACT_KEY,
+  workspaceFileOperation,
   LIST_WORKSPACE_FILES_TOOL_NAME,
   SEARCH_WORKSPACE_TOOL_NAME,
   isCodeFileToolName,
@@ -157,6 +159,7 @@ import { BACKGROUND_TOOL_INVOCATION_CONFIG_KEY } from './invocation';
 import { mergeCodeFilesIntoContext } from './codeFilesSession';
 import { toolValidationFeedback } from './validationFeedback';
 import { explainWorkspacePathRejection } from '~/code/paths';
+import { captureTrigger } from '~/agents/authority/trigger';
 import { createSkillContentDigest } from './compatibility';
 import { isMissingSandboxPathError } from '~/files/code';
 import { observeToolExecution } from '~/telemetry/tools';
@@ -294,8 +297,13 @@ export interface ToolExecuteOptions {
   /** Host observer, called only after authoring has bound an authorized identity. */
   onSkillAuthored?: (binding: Pick<AuthoredSkillBinding, 'name' | 'id' | 'primed'>) => void;
   /** Host-captured authority ceiling, never runnable/model metadata. */
-  scheduledMCPExecution?: Pick<ScheduleMCPExecution, 'enrolled' | 'identity'> &
-    Partial<Pick<ScheduleMCPExecution, 'detaches'>>;
+  scheduledMCPExecution?: Pick<RunGrantExecution, 'enrolled' | 'identity'> &
+    Partial<Pick<RunGrantExecution, 'detaches'>>;
+  /**
+   * The context the host built for this run, never runnable or model metadata. Work the run
+   * sends to the background keeps the run's trigger from it.
+   */
+  runContext?: RunContext;
   /**
    * Host-owned signal for the foreground run. This is authoritative across
    * graph reconstruction (including approval resume); the SDK event signal is
@@ -334,6 +342,9 @@ export interface ToolExecuteOptions {
   /** Run steps whose call resolved to the attached-workspace `bash_tool`
    *  instance; the step-completed handler consumes them to stamp `executor`. */
   attachedCommandStepIds?: Set<string>;
+  /** The skill each `skill` call of the run loaded, by tool call id with its run step; the
+   *  step-completed handlers read them to stamp `skillId`, which names the skill that ran. */
+  skillCalls?: Map<string, { stepId?: string; skillId: string }>;
   /** Durable internal-completion adapter, present only for an Event Actor invocation. */
   eventActorDetachedAction?: EventActorDetachedActionLifecycle;
   /** Called once per batch before tool execution to lazily provision files to tool
@@ -5414,15 +5425,17 @@ async function handleSkillToolCall(
     }
   }
 
+  const skillId = skill._id.toString();
   options.onSkillResolved?.(
     {
-      id: skill._id.toString(),
+      id: skillId,
       name: skill.name,
       version: skill.version,
       contentDigest: createSkillContentDigest(skill.body),
     },
     { agentId },
   );
+  options.skillCalls?.set(tc.id, { stepId: tc.stepId, skillId });
 
   return {
     toolCallId: tc.id,
@@ -5669,6 +5682,7 @@ export function createToolExecuteHandler(handlerOptions: ToolExecuteOptions): Ev
   const resumedSkillConfigurables = new Map<string, Record<string, unknown>>();
   const {
     scheduledMCPExecution,
+    runContext,
     runSignal: hostRunSignal,
     foregroundRunId,
     loadTools,
@@ -5685,6 +5699,8 @@ export function createToolExecuteHandler(handlerOptions: ToolExecuteOptions): Ev
     backgroundCompletionResultMaxChars = AGENT_BACKGROUND_COMPLETION_RESULT_MAX_CHARS_DEFAULT,
     provisionFiles,
   } = handlerOptions;
+  /** Kept by each task this run sends to the background, for the turn that reports it. */
+  const trigger = captureTrigger(runContext);
 
   const handler: EventHandler = {
     handle: async (_event: string, data: ToolExecuteBatchRequest) => {
@@ -6205,6 +6221,7 @@ export function createToolExecuteHandler(handlerOptions: ToolExecuteOptions): Ev
                   try {
                     const admission = await backgroundToolCompletion.preregister({
                       scheduleMCPIdentity: scheduledMCPExecution?.identity ?? null,
+                      ...(trigger && { trigger }),
                       taskId: task.id,
                       toolCallId: tc.id,
                       toolName: tc.name,
@@ -7396,6 +7413,33 @@ export function createToolExecuteHandler(handlerOptions: ToolExecuteOptions): Ev
                     if (filtered != null) {
                       return filtered;
                     }
+                    let fileConfigurable = mergedConfigurable;
+                    const args = tc.args as { workspace?: unknown; path?: unknown };
+                    if (args?.workspace !== undefined && workspaceFileOperation(tc.name)) {
+                      const scope = getCodeExecutionContext(mergedConfigurable);
+                      const workspace =
+                        scope?.codeWorkspace?.workspaceId === args.workspace
+                          ? scope?.codeWorkspace
+                          : scope?.additionalCodeWorkspaces?.find(
+                              ({ workspaceId }) => workspaceId === args.workspace,
+                            );
+                      const hostPath =
+                        tc.name === SEARCH_WORKSPACE_TOOL_NAME ||
+                        tc.name === LIST_WORKSPACE_FILES_TOOL_NAME ||
+                        (typeof args.path === 'string' && args.path.startsWith('workspace/'));
+                      if (!workspace || !hostPath) {
+                        return errorResult(
+                          tc,
+                          'Choose an attached workspace and use a workspace/ path.',
+                        );
+                      }
+                      if (workspace !== scope?.codeWorkspace) {
+                        fileConfigurable = {
+                          ...mergedConfigurable,
+                          codeExecutionContext: { ...scope, codeWorkspace: workspace },
+                        };
+                      }
+                    }
                     let handlerResult: ToolExecuteResult;
                     try {
                       handlerResult = await observeToolExecution(
@@ -7414,7 +7458,7 @@ export function createToolExecuteHandler(handlerOptions: ToolExecuteOptions): Ev
                           } else if (tc.name === Constants.READ_FILE) {
                             return handleReadFileCall(
                               tc,
-                              mergedConfigurable,
+                              fileConfigurable,
                               options,
                               req,
                               () => {
@@ -7425,7 +7469,7 @@ export function createToolExecuteHandler(handlerOptions: ToolExecuteOptions): Ev
                           } else if (tc.name === SEARCH_WORKSPACE_TOOL_NAME) {
                             return handleWorkspaceSearchCall(
                               tc,
-                              mergedConfigurable,
+                              fileConfigurable,
                               options,
                               req,
                               runSignal,
@@ -7433,7 +7477,7 @@ export function createToolExecuteHandler(handlerOptions: ToolExecuteOptions): Ev
                           } else if (tc.name === LIST_WORKSPACE_FILES_TOOL_NAME) {
                             return handleWorkspaceListCall(
                               tc,
-                              mergedConfigurable,
+                              fileConfigurable,
                               options,
                               req,
                               runSignal,
@@ -7441,7 +7485,7 @@ export function createToolExecuteHandler(handlerOptions: ToolExecuteOptions): Ev
                           } else if (tc.name === CREATE_FILE_TOOL_NAME && isFileAuthoringCall) {
                             return handleCreateFileCall(
                               tc,
-                              mergedConfigurable,
+                              fileConfigurable,
                               options,
                               req,
                               sourceConfigurable,
@@ -7451,7 +7495,7 @@ export function createToolExecuteHandler(handlerOptions: ToolExecuteOptions): Ev
                           } else if (tc.name === EDIT_FILE_TOOL_NAME && isFileAuthoringCall) {
                             return handleEditFileCall(
                               tc,
-                              mergedConfigurable,
+                              fileConfigurable,
                               options,
                               req,
                               sandboxContext,

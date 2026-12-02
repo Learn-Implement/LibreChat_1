@@ -1,3 +1,4 @@
+export * from './access';
 export * from './avatars';
 export * from './attachments';
 export * from './chain';
@@ -8,6 +9,7 @@ export * from './checkpointer';
 export * from './checkpoints/deletion';
 export * from './compatibility';
 export * from './compaction';
+export * from './queuedCompaction';
 export * from './contact';
 export * from './context';
 export * from './control';
@@ -20,6 +22,26 @@ export * from './errors';
 export * from './eventRetention';
 export * from './envelope';
 export * from './authority';
+export * from './events/subject';
+export * from './events/reconcile';
+export { createRedeliverer } from './events/redeliver';
+export type { Redeliverer, RedeliverDeps } from './events/redeliver';
+export { createRenewer } from './events/renew';
+export type { Renewer, RenewerDeps, RenewPass } from './events/renew';
+export { createConnectionSharing } from './events/sharing';
+export type {
+  Unowned,
+  SharingUser,
+  ConnectionSharing,
+  ConnectionSharingDeps,
+} from './events/sharing';
+export * from './events/handlers';
+export * from './events/setup';
+export * from './events/sources';
+export * from './events/receive';
+export { createProviders } from './events/providers';
+export type { Providers } from './events/providers';
+export * from './events/watch';
 export * from './execution';
 export * from './files';
 export * from './handlers';
@@ -83,6 +105,7 @@ export * from './sdk';
 export * from './convoPersistence';
 export * from './testHook';
 export * from './tools';
+export * from './summary';
 export * from './validation';
 export * from './added';
 export * from './load';
@@ -100,6 +123,7 @@ export { backgroundTaskRegistry, registerBackgroundTaskShutdown } from './backgr
 export * from './workspace';
 export * from './reasoningLabels';
 export * from './refusal';
+export * from './truncation';
 export * from './toolValidation';
 export * from './toolTiming';
 export * from './remote';

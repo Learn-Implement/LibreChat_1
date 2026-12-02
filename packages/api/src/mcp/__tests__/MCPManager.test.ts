@@ -27,8 +27,8 @@ import {
   resolveOboToken,
 } from '~/mcp/oauth';
 import { withToolApprovalExecution, withToolApprovalTransport } from '~/tools/approval';
-import { executionFixture, readTool } from '~/schedules/authorization/execution.helper';
 import { createMCPRequestContext, cleanupMCPRequestContext } from '~/mcp/request';
+import { executionFixture, readTool } from '~/agents/authority/execution.helper';
 import { MCPServersInitializer } from '~/mcp/registry/MCPServersInitializer';
 import { MCPServerInspector } from '~/mcp/registry/MCPServerInspector';
 import { ConnectionsRepository } from '~/mcp/ConnectionsRepository';
@@ -958,7 +958,7 @@ describe('MCPManager', () => {
       );
       const call = (agentId = 'root') =>
         manager.callTool({
-          user: fixture.user,
+          user: fixture.caller,
           serverName: 'warehouse',
           serverConfig: fixture.config,
           toolName: 'query',
@@ -1073,6 +1073,60 @@ describe('MCPManager', () => {
       });
       expect(String(failure)).not.toContain('PRIVATE');
       expect(request).not.toHaveBeenCalled();
+    });
+
+    it("tells the run's subject when the server rejects the owner's sign-in, and not otherwise", async () => {
+      const { fixture, request } = await setupScheduled();
+      const rejected = jest.fn();
+      const manager = new MCPManager();
+      const connection = {
+        capabilityProfile: STANDARD_MCP_CAPABILITY_PROFILE,
+        isConnected: jest.fn().mockResolvedValue(true),
+        setRequestHeaders: jest.fn(),
+        fetchToolsSnapshot: jest.fn().mockResolvedValue({ tools: [readTool], complete: true }),
+        timeout: 30_000,
+        client: fakeClient(request, { tools: {} }),
+      } as unknown as MCPConnection;
+      jest.spyOn(manager, 'getConnection').mockResolvedValue(connection);
+      const call = () =>
+        manager.callTool({
+          user: fixture.caller,
+          serverName: 'warehouse',
+          serverConfig: fixture.config,
+          toolName: 'query',
+          provider: 'openai',
+          flowManager: {} as Parameters<MCPManager['callTool']>[0]['flowManager'],
+          scheduledMCPInvocation: { ...fixture.invocation('root'), rejected },
+        });
+      await call();
+      expect(rejected).not.toHaveBeenCalled();
+      request.mockRejectedValue(Object.assign(new Error('HTTP 401'), { status: 401 }));
+      await expect(call()).rejects.toMatchObject({ failure: { reason: 'credential_rejected' } });
+      expect(rejected).toHaveBeenCalledWith('warehouse');
+    });
+
+    it("tells the run's subject when an unattended call meets a sign-in prompt", async () => {
+      const { fixture } = await setupScheduled();
+      const rejected = jest.fn();
+      const manager = new MCPManager();
+      jest.spyOn(manager, 'getConnection').mockImplementation(async (options) => {
+        await options.oauthStart?.('https://resource.example/authorize');
+        options.signal?.throwIfAborted();
+        throw new Error('unreachable');
+      });
+      await expect(
+        manager.callTool({
+          user: fixture.caller,
+          serverName: 'warehouse',
+          serverConfig: fixture.config,
+          toolName: 'query',
+          provider: 'openai',
+          flowManager: {} as Parameters<MCPManager['callTool']>[0]['flowManager'],
+          scheduledMCPInvocation: { ...fixture.invocation('root'), rejected },
+          unattended: true,
+        }),
+      ).rejects.toThrow();
+      expect(rejected).toHaveBeenCalledWith('warehouse');
     });
 
     it('never automatically replays a protected call after resource bearer rejection', async () => {
@@ -7784,6 +7838,142 @@ describe('MCPManager', () => {
         generationSpy.mockRestore();
         notifySpy.mockRestore();
       }
+    });
+
+    describe('during a catalog refresh', () => {
+      const serverConfig: t.ParsedServerConfig = {
+        type: 'streamable-http',
+        url: 'https://mcp.example.com/mcp',
+        source: 'yaml',
+        startup: false,
+      };
+      const toolFunctions: t.LCAvailableTools = {
+        [`refreshed_mcp_${serverName}`]: {
+          type: 'function',
+          function: {
+            name: `refreshed_mcp_${serverName}`,
+            description: '',
+            parameters: { type: 'object' },
+          },
+        },
+      };
+      let generationSpy: jest.SpyInstance;
+
+      beforeEach(() => {
+        generationSpy = jest
+          .spyOn(toolsChanged, 'getMCPToolsChangedGeneration')
+          .mockResolvedValue('generation-a');
+        mockAppConnections({
+          has: jest.fn().mockResolvedValue(false),
+          get: jest.fn().mockResolvedValue(null),
+        });
+        (mockRegistryInstance.getServerConfig as jest.Mock).mockResolvedValue(serverConfig);
+        (MCPConnectionFactory.create as jest.Mock).mockResolvedValue(mockConnection);
+        (MCPServerInspector.getToolCatalog as jest.Mock).mockResolvedValue({
+          tools: toolFunctions,
+        });
+      });
+
+      afterEach(() => {
+        generationSpy.mockRestore();
+      });
+
+      it('reads the reconnected catalog instead of reporting a cold server', async () => {
+        const manager = await MCPManager.createInstance(newMCPServersConfig());
+        const release = manager.beginCatalogRefresh(userId, serverName);
+        let settled = false;
+        const snapshot = manager
+          .getServerToolFunctionsSnapshot(userId, serverName, serverConfig, {
+            deadlineMs: Date.now() + 3000,
+          })
+          .finally(() => {
+            settled = true;
+          });
+
+        await new Promise((resolve) => setImmediate(resolve));
+        expect(settled).toBe(false);
+
+        await manager.getUserConnection({ serverName, user: mockUser, forceNew: true });
+        release();
+
+        await expect(snapshot).resolves.toEqual({
+          tools: toolFunctions,
+          publicationGeneration: 'generation-a',
+        });
+        expect(MCPConnectionFactory.create).toHaveBeenCalledTimes(1);
+        expect(MCPServerInspector.getToolCatalog).toHaveBeenCalledWith(
+          serverName,
+          mockConnection,
+          expect.any(Number),
+          expect.any(AbortSignal),
+        );
+      });
+
+      it('waits for every overlapping refresh to release', async () => {
+        const manager = await MCPManager.createInstance(newMCPServersConfig());
+        const first = manager.beginCatalogRefresh(userId, serverName);
+        const second = manager.beginCatalogRefresh(userId, serverName);
+        let settled = false;
+        const snapshot = manager
+          .getServerToolFunctionsSnapshot(userId, serverName, serverConfig, {
+            deadlineMs: Date.now() + 3000,
+          })
+          .finally(() => {
+            settled = true;
+          });
+
+        first();
+        first();
+        await new Promise((resolve) => setImmediate(resolve));
+        expect(settled).toBe(false);
+
+        second();
+        await expect(snapshot).resolves.toEqual({ tools: null });
+      });
+
+      it('reports a cold server once the refresh ends without a connection', async () => {
+        const manager = await MCPManager.createInstance(newMCPServersConfig());
+        const release = manager.beginCatalogRefresh(userId, serverName);
+        const snapshot = manager.getServerToolFunctionsSnapshot(userId, serverName, serverConfig, {
+          deadlineMs: Date.now() + 3000,
+        });
+        release();
+
+        await expect(snapshot).resolves.toEqual({ tools: null });
+        expect(MCPServerInspector.getToolCatalog).not.toHaveBeenCalled();
+      });
+
+      it('stops waiting when the caller cancels', async () => {
+        const manager = await MCPManager.createInstance(newMCPServersConfig());
+        const release = manager.beginCatalogRefresh(userId, serverName);
+        const controller = new AbortController();
+        const snapshot = manager.getServerToolFunctionsSnapshot(userId, serverName, serverConfig, {
+          deadlineMs: Date.now() + 3000,
+          signal: controller.signal,
+        });
+        controller.abort();
+
+        try {
+          await expect(snapshot).resolves.toEqual({ tools: null });
+        } finally {
+          release();
+        }
+      });
+
+      it('does not wait on a refresh for another server', async () => {
+        const manager = await MCPManager.createInstance(newMCPServersConfig());
+        const release = manager.beginCatalogRefresh(userId, 'other-server');
+
+        try {
+          await expect(
+            manager.getServerToolFunctionsSnapshot(userId, serverName, serverConfig, {
+              deadlineMs: Date.now() + 3000,
+            }),
+          ).resolves.toEqual({ tools: null });
+        } finally {
+          release();
+        }
+      });
     });
 
     it('rejects a live snapshot after another replica rotates its publication generation', async () => {
