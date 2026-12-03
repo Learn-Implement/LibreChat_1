@@ -1,6 +1,23 @@
 import { isAxiosError } from 'axios';
 import type { AxiosResponse } from 'axios';
 import type {
+  ConnectionInstallRequest,
+  ConnectionBindRequest,
+  ConnectionMarkRequest,
+  ConnectionRemoved,
+  ConnectionInstall,
+  AdminConnections,
+  ConnectionChoicesResponse,
+  EventSetupAccess,
+  AdminConnection,
+  ConnectionUsage,
+  EventSourceCreateRequest,
+  ConnectionTokenRequest,
+  EventSourceSecret,
+  EventSources,
+  EventSource,
+} from './types/connections';
+import type {
   AgentChannel,
   ActivateAgentChannel,
   SlackChannelManifest,
@@ -16,22 +33,6 @@ import type {
   SlackWorkspaceRouteStatus,
   SetSlackWorkspaceRoute,
 } from './types/channels';
-import type {
-  ConnectionInstallRequest,
-  ConnectionBindRequest,
-  ConnectionMarkRequest,
-  ConnectionRemoved,
-  ConnectionInstall,
-  AdminConnections,
-  ConnectionChoicesResponse,
-  EventSetupAccess,
-  AdminConnection,
-  ConnectionUsage,
-  EventSourceCreateRequest,
-  EventSourceSecret,
-  EventSources,
-  EventSource,
-} from './types/connections';
 import type {
   SubscriptionCreateInput,
   SubscriptionUpdateInput,
@@ -68,6 +69,7 @@ import type {
 } from './types/channelIdentity';
 import type { TInsightsAccessResponse, TInsightsParams, TInsightsResponse } from './types/insights';
 import type { CodeSetupAttempt, CodeSetupApprovalRequest } from './codeSetup';
+import type { PlaygroundChange, PlaygroundState } from './playground';
 import type { RunGrantView, ConfirmRunGrant } from './types/runGrant';
 import type { WatchesResponse } from './types/watches';
 import type { TFileConfig } from './file-config';
@@ -930,8 +932,37 @@ export const getToolCalls = (params: q.GetToolCallParams): Promise<q.ToolCallRes
 
 /* Files */
 
-export const getTrashedFiles = (cursor?: string): Promise<f.FilePage<f.TrashedFile>> =>
-  request.get(endpoints.fileTrash(), cursor ? { params: { cursor } } : undefined);
+export const getTrashedFiles = (
+  cursorOrParams?: string | f.TrashListQueryParams,
+  signal?: AbortSignal,
+): Promise<f.TrashPage> => {
+  const params: Record<string, string | number> = {};
+  if (typeof cursorOrParams === 'string') {
+    if (cursorOrParams) {
+      params.cursor = cursorOrParams;
+    }
+  } else if (cursorOrParams) {
+    for (const [key, value] of Object.entries(cursorOrParams)) {
+      if (key === 'paged') {
+        if (value === true) {
+          params.paged = 'true';
+        }
+        continue;
+      }
+      if (value !== undefined && value !== '') {
+        params[key] = value as string | number;
+      }
+    }
+  }
+  const config: { params?: Record<string, string | number>; signal?: AbortSignal } = {};
+  if (Object.keys(params).length > 0) {
+    config.params = params;
+  }
+  if (signal) {
+    config.signal = signal;
+  }
+  return request.get(endpoints.fileTrash(), Object.keys(config).length > 0 ? config : undefined);
+};
 export const trashFile = (id: string): Promise<void> => request.post(endpoints.trashedFile(id));
 export const restoreFile = (id: string): Promise<void> => request.post(endpoints.restoreFile(id));
 async function changeFileTrash(path: string, fileIds: string[]): Promise<f.FileTrashResult> {
@@ -983,6 +1014,19 @@ export const getFiles = (params?: { limit?: number }): Promise<f.TFile[]> => {
     endpoints.files(),
     params?.limit != null ? { params: { limit: params.limit } } : undefined,
   );
+};
+
+export const getFilesPage = (
+  params: f.FileListQueryParams = {},
+  signal?: AbortSignal,
+): Promise<f.FileListPage> => {
+  const query: Record<string, string | number> = { paged: 'true' };
+  for (const [key, value] of Object.entries(params)) {
+    if (value !== undefined && value !== '') {
+      query[key] = value;
+    }
+  }
+  return request.get(endpoints.files(), { params: query, signal });
 };
 
 /**
@@ -1425,6 +1469,22 @@ export function getConversationById(
   return request.get(endpoints.conversationById(id), signal ? { signal } : undefined);
 }
 
+/**
+ * The conversation, or `null` when there is nothing to show for it yet, such as a chat whose
+ * run started before its record was written. Answered 204 by the server rather than 404, so
+ * asking about such a chat logs no failed resource load in the browser.
+ */
+export async function getConversationIfFound(
+  id: string,
+  signal?: AbortSignal,
+): Promise<s.TConversationDetail | null> {
+  const data: s.TConversationDetail | '' | null = await request.get(
+    endpoints.conversationIfFound(id),
+    signal ? { signal } : undefined,
+  );
+  return data != null && typeof data === 'object' ? data : null;
+}
+
 export function updateConversation(
   payload: t.TUpdateConversationRequest,
 ): Promise<t.TUpdateConversationResponse> {
@@ -1557,6 +1617,17 @@ export const branchMessage = async (
 ): Promise<m.TBranchMessageResponse> => {
   return request.post(withToolCallPreviews(endpoints.messagesBranch()), payload);
 };
+
+export function getPlayground(conversationId: string): Promise<PlaygroundState> {
+  return request.get(endpoints.playground(conversationId));
+}
+
+export function changePlayground(
+  conversationId: string,
+  change: PlaygroundChange,
+): Promise<{ messageId: string }> {
+  return request.post(endpoints.playground(conversationId), change);
+}
 
 export function deleteMessage(payload: {
   conversationId: string;
@@ -1831,6 +1902,13 @@ export function listSkills(params?: sk.TSkillListRequest): Promise<sk.TSkillList
 
 export function getSchedules(): Promise<sch.TSchedulesResponse> {
   return request.get(endpoints.schedules());
+}
+
+/** One page of the caller's runs across their schedules, newest first. */
+export function getScheduleRunHistory(
+  params: { before?: string; limit?: number } = {},
+): Promise<sch.TScheduleRunHistory> {
+  return request.get(endpoints.scheduleRuns(params));
 }
 
 export function queueLiveCompaction(payload: {
@@ -2501,6 +2579,14 @@ export function getAgentEventSubscriptionActivity(
 ): Promise<EventActivityPage> {
   return request.get(endpoints.agentEventSubscriptionActivity(id, before));
 }
+/** What the latest events did across every subscription the caller owns; `before` pages back. */
+export function getAgentEventActivity(before?: string): Promise<EventActivityPage> {
+  return request.get(endpoints.agentEventActivity(before));
+}
+/** What the latest events did across the tenant's subscriptions, for whoever manages events. */
+export function getAgentEventSetupActivity(before?: string): Promise<EventActivityPage> {
+  return request.get(endpoints.agentEventSetupActivity(before));
+}
 /** Runs a sample of one event type through the subscription's rules; nothing is started. */
 export function testAgentEventSubscription(
   id: string,
@@ -2534,6 +2620,16 @@ export function removeAgentEventConnection(id: string): Promise<ConnectionRemove
 }
 export function getAgentEventConnectionUsage(id: string): Promise<ConnectionUsage> {
   return request.get(endpoints.agentEventSetupUsage(id));
+}
+/** Adds a GitHub token connection owned by the caller. The token is never returned. */
+export function createAgentEventTokenConnection(
+  payload: ConnectionTokenRequest,
+): Promise<AdminConnection> {
+  return request.post(endpoints.agentEventSetupTokens(), payload);
+}
+/** Removes a GitHub token connection the caller may delete, with the webhooks it made. */
+export function removeAgentEventTokenConnection(id: string): Promise<ConnectionRemoved> {
+  return request.delete(endpoints.agentEventSetupToken(id));
 }
 /** The tenant's webhook sources. None of them carries a secret. */
 export function getAgentEventSources(): Promise<EventSources> {

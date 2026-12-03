@@ -8,6 +8,7 @@ import {
   createMethods,
   createWatches,
   createTriggerRuns,
+  createEventLogs,
   createConnections,
   createSubscriptions,
   createSubscriptionGrantStorage,
@@ -38,6 +39,7 @@ import {
   REPOSITORY_ID,
   INSTALLATION_ID,
   reviewSubmitted,
+  pullRequestClosed,
   issueCommentCreated,
   reviewCommentCreated,
 } from './fixtures.helper';
@@ -51,6 +53,7 @@ import { createDeadLetters } from '~/agents/triggers/dead';
 import { createWatchContinueResolver } from './watch';
 import { getMCPRequestContext } from '~/mcp/request';
 import { placeRun } from '~/agents/authority/host';
+import { describeEvent, toDetail } from './turn';
 import { createRoute } from './route';
 import { normalize } from './catalog';
 import { itemKey } from './item';
@@ -99,6 +102,7 @@ interface Sent {
     agent_id: string;
     clientRequestId: string;
     conversationId?: string;
+    newConversationId?: string;
     parentMessageId?: string;
     agentTrigger?: { detail?: Told };
     agentEvent?: { detail?: Told };
@@ -197,6 +201,23 @@ const route = (running: AgentTriggerService) =>
     watches: {
       following: watches.following,
       subscription: (id) => runAsSystem(() => subscriptions.get(id)),
+    },
+  } satisfies RouteDeps);
+
+/** The router as ingress wires it for a subscription that groups: claims and the join-only enqueue. */
+const grouping = (running: AgentTriggerService, join = true, log?: RouteDeps['log']) =>
+  createRoute({
+    match: subscriptions.match,
+    enqueue: (envelope, options) => running.enqueue(envelope, options),
+    ...(join && { join: (envelope, options) => running.join(envelope, options) }),
+    ...(log && { log }),
+    access: async () => 'write',
+    watches: {
+      following: watches.following,
+      subscription: (id) => runAsSystem(() => subscriptions.get(id)),
+      claim: watches.claim,
+      publish: watches.publish,
+      release: watches.release,
     },
   } satisfies RouteDeps);
 
@@ -372,6 +393,7 @@ beforeEach(async () => {
       'AgentEventWatch',
       'AgentEventSubscription',
       'AgentEventConnection',
+      'AgentEventLog',
       'AgentTriggerDelivery',
       'AgentTriggerLaneSequence',
       'ScheduleRun',
@@ -468,6 +490,137 @@ describe('the hourly cap', () => {
     await idle();
     expect(sent).toHaveLength(3);
     expect(await recorded()).toHaveLength(3);
+  });
+});
+
+describe('the first burst of a grouped conversation', () => {
+  /** A review that starts the conversation, then two more events about the same pull request. */
+  async function first(running: AgentTriggerService, connection: Connection, join = true) {
+    const send = (occurrences: Occurrence[]) =>
+      grouping(
+        running,
+        join,
+      )({
+        verified: { digest: (++digests).toString(16).padStart(64, '0') },
+        occurrences,
+        connection,
+        window: WINDOW,
+        watch: { ttlMs: MINUTE * 60 },
+      });
+    await send(review(1));
+    await Promise.all([send(comment(2)), send(note(3))]);
+  }
+
+  it('arrives as the one turn that starts the conversation', async () => {
+    const running = await run();
+    const connection = await bind();
+    await subscribe(connection, { group: { by: 'item' } });
+
+    await first(running, connection);
+    close();
+    const all = await ended();
+
+    // One request, the start, carrying every event of the burst; the other two rode along.
+    expect(sent).toHaveLength(1);
+    expect(carried(sent[0])).toEqual(['comment at 2', 'note at 3', 'review at 1']);
+    const roots = all.filter((row) => row.batchRootId == null);
+    expect(roots).toHaveLength(1);
+    expect(all.every((row) => row.envelope.mode === 'fire')).toBe(true);
+    // The start runs into the conversation its claim reserved.
+    const [claim] = await mongoose.models.AgentEventWatch.find({}).lean<Watch[]>();
+    const [root] = roots;
+    expect(root.envelope.mode === 'fire' && root.envelope.run?.conversationId).toBe(
+      claim.conversationId,
+    );
+    await idle();
+    expect(sent).toHaveLength(1);
+  });
+
+  it.each(['single', 'repository'] as const)(
+    'runs three dev merges once when gathering by %s',
+    async (by) => {
+      const running = await run();
+      const connection = await bind();
+      const subscription = await subscribe(connection, {
+        events: ['github.pull_request.closed'],
+        group: { by },
+        window: { ms: WINDOW.defaultMs, scope: 'group' },
+        prompt: 'Sync after PRs {{number}}.',
+        when: {
+          match: 'all',
+          rules: [
+            { field: 'base', op: 'is', value: 'dev' },
+            { field: 'outcome', op: 'is', value: 'merged' },
+          ],
+        },
+      });
+      const send = grouping(running, true, createEventLogs(mongoose));
+      const merge = (number: number) => {
+        const body = set(pullRequestClosed(), 'pull_request.number', number);
+        set(body, 'pull_request.base.ref', 'dev');
+        set(body, 'pull_request.closed_at', at(number - 40));
+        return send({
+          verified: { digest: number.toString(16).padStart(64, '0') },
+          occurrences: read('pull_request', body),
+          connection,
+          window: WINDOW,
+          watch: { ttlMs: MINUTE * 60 },
+        });
+      };
+      for (const number of [41, 42, 43]) {
+        expect((await merge(number)).enqueued).toBe(1);
+      }
+      close();
+      const all = await ended();
+      expect(await merge(42)).toMatchObject({ enqueued: 0, duplicates: 1 });
+      expect(all).toHaveLength(3);
+      expect(all.filter((row) => row.batchRootId == null)).toHaveLength(1);
+      expect(sent).toHaveLength(1);
+      expect(await recorded()).toHaveLength(1);
+      expect(await hourly(subscription.id)).toBe(1);
+      expect(sent[0].body.text).toBe('Sync after PRs 41, 42, 43.');
+      const detail = toDetail(sent[0].body.agentTrigger?.detail);
+      const block = describeEvent({
+        event: { type: 'github.pull_request.closed', occurredAt: at(0) },
+        detail,
+      });
+      expect(block).toContain('sent about several items');
+      const data = JSON.parse(block!.split('Event data (JSON):\n')[1]);
+      expect(
+        data.events.map((event: { pull_request: number }) => event.pull_request).sort(),
+      ).toEqual([41, 42, 43]);
+      expect(data.events).toEqual(
+        Array(3).fill(
+          expect.objectContaining({
+            repository: 'example-org/widgets',
+            state: 'merged',
+          }),
+        ),
+      );
+    },
+  );
+
+  it('continues the conversation in a turn of its own where the join-only enqueue is absent', async () => {
+    const running = await run();
+    const connection = await bind();
+    await subscribe(connection, { group: { by: 'item' } });
+
+    await first(running, connection, false);
+    close();
+    await ended();
+
+    // The start alone, then the two later events gathered into one turn that continues it. They
+    // run on lanes of their own, and the resolver that holds a continuation until its
+    // conversation has a reply is not wired here, so either request can reach the chat route
+    // first: each is told by its kind, not by its place in `sent`.
+    expect(sent).toHaveLength(2);
+    const starts = sent.filter((request) => request.body.agentTrigger != null);
+    const turns = sent.filter((request) => request.body.agentEvent != null);
+    expect(starts.map(carried)).toEqual([['review at 1']]);
+    expect(turns.map(carried)).toEqual([['comment at 2', 'note at 3']]);
+    const [claim] = await mongoose.models.AgentEventWatch.find({}).lean<Watch[]>();
+    expect(starts[0].body.newConversationId).toBe(claim.conversationId);
+    expect(turns[0].body.conversationId).toBe(claim.conversationId);
   });
 });
 

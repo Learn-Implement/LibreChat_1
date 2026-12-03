@@ -8,6 +8,7 @@ const {
   createConcurrencyLimiter,
   loadSkillStates,
   resolveInitializationProjectContext,
+  projectsAccessFor,
   initializeAgent,
   primeInvokedSkillsForProfiles,
   createWorkspaceAttachmentPrimer,
@@ -18,7 +19,7 @@ const {
   getCustomEndpointConfig,
   getProviderConfig,
   discoverConnectedAgents,
-  resolveAgentTokenConfig,
+  createAgentTokenConfigResolver,
   resolveAgentScopedSkillIds,
   resolveModelSpecSkillIds,
   getAgentStartupTelemetry,
@@ -57,18 +58,21 @@ const {
   initializeWithAuthority,
   retainScheduleMCPCompletion,
   scheduleExecution,
+  grantExecution,
   scheduleSubject,
   subscriptionSubject,
   keySubject,
   getMCPRequestContext,
   createSubagentCodeRouting,
   hasEntityEmbeddings,
+  isStableContextEnabled,
   AgentNotFoundError,
 } = require('@librechat/api');
 const {
   resolveSubagents,
   hasSubagentCapability,
   ResourceType,
+  CacheKeys,
   EModelEndpoint,
   PermissionBits,
   MAX_SUBAGENT_DEPTH,
@@ -128,7 +132,7 @@ const {
   claimBackgroundToolResult,
   createDeadBackgroundToolClaimRecovery,
 } = require('./backgroundCompletion');
-const { logViolation } = require('~/cache');
+const { logViolation, getLogStores } = require('~/cache');
 const db = require('~/models');
 const { getFileStorage } = require('~/server/services/Files/operations');
 const { getAppConfig } = require('~/server/services/Config');
@@ -625,6 +629,7 @@ const initializeClientWithProvider = async ({
       codeApiMaxRetryWaitMs: appConfig?.endpoints?.agents?.codeApiMaxRetryWaitMs,
       timeoutMs: appConfig?.endpoints?.agents?.workspaceAttachments?.timeoutMs,
       concurrency: appConfig?.endpoints?.agents?.workspaceAttachments?.concurrency,
+      uploadOrder: isStableContextEnabled(appConfig),
     },
   });
 
@@ -670,6 +675,8 @@ const initializeClientWithProvider = async ({
       getConvo: db.getConvo,
       getChatProject: db.getChatProject,
       getProjectFiles: db.getProjectFiles,
+      canUseProjects: projectsAccessFor(req.user, db),
+      projectsConfig: req.config?.projects,
     },
   );
 
@@ -705,6 +712,7 @@ const initializeClientWithProvider = async ({
       conversationId,
       requestedMode: runtimeRequestBody?.codeEnvironmentMode,
       requestedSelections: runtimeRequestBody?.codeWorkspaces,
+      defaultSelections: grantExecution(getMCPRequestContext(req, res))?.codeWorkspaces,
       readDecision: (id) => db.readAdmittedConvoCodeEnvironmentDecision(req.user.id, id),
     });
   req.resolvedConversation = admittedConversation;
@@ -2013,12 +2021,17 @@ const initializeClientWithProvider = async ({
   }
   /** Price emitted usage per producing agent too, so the streamed/persisted
    *  `metadata.usage.cost` matches the per-agent balance transaction. */
-  usageCost.resolveEndpointTokenConfig = (usage) =>
-    resolveAgentTokenConfig({
-      agentId: usage?.agentId,
-      byAgentId: endpointTokenConfigByAgentId,
-      fallback: usageCost.endpointTokenConfig,
-    });
+  const { resolveEndpointTokenConfig } = await createAgentTokenConfigResolver({
+    agentToolContexts,
+    byAgentId: endpointTokenConfigByAgentId,
+    fallback: usageCost.endpointTokenConfig,
+    appConfig,
+    primaryEndpoint: primaryConfig.endpoint,
+    userId: req.user?.id,
+    tenantId: req.user?.tenantId,
+    tokenConfigStore: getLogStores(CacheKeys.TOKEN_CONFIG),
+  });
+  usageCost.resolveEndpointTokenConfig = resolveEndpointTokenConfig;
 
   const eventTaskId = req._agentEventTaskId;
   const eventChildActivity =
@@ -2162,6 +2175,7 @@ const initializeClientWithProvider = async ({
      *  agents + subagents); falls back to the primary config when an agent
      *  isn't present or has no configured rates. */
     endpointTokenConfigByAgentId,
+    resolveEndpointTokenConfig,
     /** Capture sinks the handlers fill during the run; `sendCompletion` reads
      *  them to persist the breakdown + usage rollup on the response message. */
     contextUsageSink,

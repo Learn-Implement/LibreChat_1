@@ -53,9 +53,11 @@ const {
   assertCodeExecutionApprovalBinding,
   collectReachableAgents,
   rejectChangedResumeProjectContext,
+  projectsAccessFor,
   PROJECT_CONTEXT_CHANGED_REASON,
   PROJECT_CONTEXT_CHANGED_RESPONSE,
   restoreExecutionContext,
+  restorePromptTimes,
   collectApprovedToolCalls,
   asksEveryUse,
   recoverTurnMessageReference,
@@ -1846,6 +1848,8 @@ const ResumeAgentController = async (req, res, next, initializeClient, addTitle)
           getConvo,
           getChatProject,
           getProjectFiles,
+          canUseProjects: projectsAccessFor(req.user, { getRoleByName }),
+          projectsConfig: req.config?.projects,
           logger,
           finalizeJob: async (reason) =>
             (await GenerationJobManager.completeJob(streamId, reason, job.createdAt)) === true,
@@ -1942,7 +1946,7 @@ const ResumeAgentController = async (req, res, next, initializeClient, addTitle)
       );
       resumeAcknowledged = true;
 
-      req.turnStartedAt = job.createdAt;
+      restorePromptTimes(req, job);
 
       await applyResumeRetention(
         req,
