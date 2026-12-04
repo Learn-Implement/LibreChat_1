@@ -662,6 +662,7 @@ const ChatForm = memo(function ChatForm({
         <Suspense fallback={null}>
           <CodeApprovalMenu
             conversation={conversation}
+            index={index}
             addedConversation={addedConvo}
             codeEnvironmentMode={codeWorkspace.mode}
             setConversation={setConversation}
@@ -735,15 +736,14 @@ const ChatForm = memo(function ChatForm({
       /* Primary composer owns the selection popup so split-view doesn't double it. */
       quote={index === 0 && quotesEnabled && <QuoteButton conversationId={conversationId} />}
       queue={
-        steering.enabled && (
-          <Queue
-            steering={steering}
-            conversationId={conversationId}
-            onRestoreToComposer={restoreReclaimedSteer}
-            canRestoreToComposer={canRestoreToComposer}
-            onStartNewChat={startQueuedInNewChat}
-          />
-        )
+        <Queue
+          steering={steering}
+          conversationId={conversationId}
+          isSubmitting={isSubmitting}
+          onRestoreToComposer={restoreReclaimedSteer}
+          canRestoreToComposer={canRestoreToComposer}
+          onStartNewChat={startQueuedInNewChat}
+        />
       }
       contextRail={
         project || composerWorkspace ? (

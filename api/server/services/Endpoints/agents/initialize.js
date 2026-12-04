@@ -25,6 +25,7 @@ const {
   getAgentStartupTelemetry,
   isContentFilterError,
   buildAgentContextAttachmentsByAgentId,
+  selectChatMessageAttachments,
   collectCodeExecutionProfileRoutes,
   getLazySubagentConfigId,
   createGraphMemberInitializer,
@@ -188,17 +189,20 @@ function createToolLoader(
     provider,
     tool_options,
     tool_resources,
+    repositoryInstructions,
+    prefetchRepositoryInstructions,
     requestBody,
     codeExecutionContext,
     attachedEnvironmentOptOut,
     accessibleMcpServerNames,
   }) {
-    const agent = { id: agentId, tools, provider, model, tool_options };
+    const agent = { id: agentId, tools, provider, model, tool_options, repositoryInstructions };
     try {
       return await loadAgentTools({
         req,
         res,
         agent,
+        prefetchRepositoryInstructions,
         signal,
         streamId,
         jobCreatedAt,
@@ -2146,7 +2150,7 @@ const initializeClientWithProvider = async ({
     traceContext: { modelLabel: endpointOption.model_parameters?.modelLabel },
     iconURL: endpointOption.iconURL,
     chatProjectId: endpointOption.chatProjectId,
-    attachments: primaryConfig.requestAttachments ?? primaryConfig.attachments,
+    ...selectChatMessageAttachments(primaryConfig, isResume),
     currentRequestAttachments: primaryConfig.currentRequestAttachments,
     agentContextAttachmentsByAgentId,
     endpointType: endpointOption.endpointType,
