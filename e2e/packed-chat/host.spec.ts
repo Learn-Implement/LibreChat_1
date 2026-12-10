@@ -1,0 +1,663 @@
+import { expect, test } from '@playwright/test';
+import type { Page } from '@playwright/test';
+
+test('packed renderer leaves the surrounding page unchanged', async ({ page }) => {
+  const errors: string[] = [];
+  const fonts: string[] = [];
+  page.on('pageerror', (error) => {
+    errors.push(error.message);
+    console.error(error);
+  });
+  page.on('response', (response) => {
+    if (response.request().resourceType() === 'font' && response.ok()) fonts.push(response.url());
+  });
+  await page.goto('/');
+  const outside = page.getByTestId('outside-utility');
+  const scope = page.locator('.librechat');
+  const hostState = () =>
+    outside.evaluate((node) => {
+      const style = getComputedStyle(node);
+      const html = document.documentElement;
+      return {
+        html: html.outerHTML.split('>')[0],
+        body: document.body.getAttribute('style'),
+        counter: getComputedStyle(document.body).counterReset,
+        storage: localStorage.getItem('color-theme'),
+        display: style.display,
+        color: style.color,
+        font: style.fontFamily,
+        token: style.getPropertyValue('--surface-primary'),
+      };
+    });
+  await expect(outside).toBeVisible({ timeout: 5000 });
+  expect(errors).toEqual([]);
+  const before = await hostState();
+  expect(before).toMatchObject({
+    color: 'rgb(123, 45, 67)',
+    storage: 'host',
+    token: '',
+    font: 'Georgia, serif',
+  });
+  await page.getByRole('button', { name: 'Mount chat' }).click();
+  await expect(scope.locator('strong')).toHaveText('Plain assistant reply');
+  await expect(page.locator('#store')).toHaveText('false');
+  await page.getByRole('button', { name: 'Toggle host atom' }).click();
+  await expect(page.locator('#store')).toHaveText('true');
+  await expect(page.getByTestId('locale')).toHaveText('Copier le code');
+  await expect(page.getByTestId('inside-utility')).toBeHidden();
+  await expect(scope).toHaveClass(/\blight\b/);
+  await expect(scope).toHaveCSS('font-family', /Inter/);
+  await expect.poll(() => fonts.some((url) => url.includes('Inter-'))).toBe(true);
+  await expect(page.locator('#lazy')).toHaveText('0');
+  expect(await hostState()).toEqual(before);
+  const light = await scope.evaluate((node) => getComputedStyle(node).backgroundColor);
+  await page.getByRole('button', { name: 'Toggle theme' }).click();
+  await expect(scope).toHaveClass(/\bdark\b/);
+  await expect(scope).not.toHaveCSS('background-color', light);
+  expect(await hostState()).toEqual(before);
+
+  await page.getByRole('button', { name: 'Portal menu' }).click();
+  await expect(scope.getByRole('menuitem', { name: 'Portal item' })).toBeVisible();
+  await page.keyboard.press('Escape');
+  await page.getByRole('button', { name: 'Add code' }).click();
+  await expect(scope.locator('.hljs-keyword')).toHaveText('const');
+  await expect(page.locator('#lazy')).toHaveText('1');
+  await page.getByRole('button', { name: 'Add math' }).click();
+  await expect(scope.locator('.katex-html')).toBeVisible();
+  await expect(page.locator('#lazy')).toHaveText('2');
+  await expect.poll(() => fonts.some((url) => url.includes('KaTeX_'))).toBe(true);
+  expect(await hostState()).toEqual(before);
+  await page.getByRole('button', { name: 'Unmount chat' }).click();
+  await expect(scope).toHaveCount(0);
+  expect(await hostState()).toEqual(before);
+  expect(errors).toEqual([]);
+});
+
+test('packed transport starts, streams, replays, and aborts with authentication', async ({
+  page,
+}) => {
+  await page.goto('/');
+  await page.getByRole('button', { name: 'Mount chat' }).click();
+  await page.getByRole('button', { name: 'Run protocol' }).click();
+  await expect(page.locator('#protocol')).toHaveText('started, streamed, resumed, aborted');
+  await expect(page.getByText('Backend reply')).toBeVisible();
+  await expect(page.getByTestId('tool-call')).toContainText('lookup_records');
+});
+
+test('uses a bundled deployment theme and its packaged font', async ({ page }) => {
+  const fonts: string[] = [];
+  page.on('response', (response) => {
+    if (response.request().resourceType() === 'font' && response.ok()) fonts.push(response.url());
+  });
+  const config = page.waitForResponse(
+    (response) => new URL(response.url()).pathname.endsWith('/api/config'),
+    { timeout: 8000 },
+  );
+  await page.goto('/?theme=bundled');
+  await page.getByRole('button', { name: 'Mount chat' }).click();
+  const scope = page.locator('.librechat');
+  const response = await config;
+  expect(response.status()).toBe(200);
+  expect(await response.json()).toEqual({ interface: { theme: 'clickhouse' } });
+  await expect(scope).toHaveAttribute('data-theme', 'clickhouse');
+  await expect(page.getByTestId('theme-font')).toHaveCSS('font-family', /Inconsolata/);
+  await expect.poll(() => fonts.some((url) => /inconsolata/i.test(url))).toBe(true);
+  await page.getByRole('button', { name: 'Toggle theme' }).click();
+  await expect(scope).toHaveCSS('background-color', 'rgb(31, 31, 28)');
+  await expect(page.getByTestId('host')).toHaveCSS('color', 'rgb(123, 45, 67)');
+  await expect(page.locator('html')).not.toHaveAttribute('data-theme', 'clickhouse');
+});
+
+test('retries startup config and applies the deployment theme without remounting', async ({
+  page,
+}) => {
+  await page.goto('/?theme=bundled');
+  const config = '**/deployment/api/config';
+  const statuses: number[] = [];
+  page.on('response', (response) => {
+    if (new URL(response.url()).pathname === '/deployment/api/config') {
+      statuses.push(response.status());
+    }
+  });
+  await page.route(config, (route) => route.fulfill({ status: 503, json: {} }), { times: 1 });
+  await page.getByRole('button', { name: 'Mount chat' }).click();
+  await expect(page.locator('.librechat')).toHaveAttribute('data-theme', 'clickhouse');
+  expect(statuses).toEqual([503, 200]);
+});
+
+for (const [theme, color] of [
+  ['inline', 'rgb(24, 35, 46)'],
+  ['override', 'rgb(47, 58, 69)'],
+]) {
+  test(`applies the ${theme} definition without host CSS`, async ({ page }) => {
+    await page.goto(`/?theme=${theme}`);
+    await page.getByRole('button', { name: 'Mount chat' }).click();
+    await expect(page.locator('.librechat')).toHaveAttribute('data-theme', theme);
+    await expect(page.locator('.librechat')).toHaveCSS('background-color', color);
+    await expect(page.getByTestId('host')).toHaveCSS('color', 'rgb(123, 45, 67)');
+  });
+}
+
+test('recovers conversation history after a failed first request', async ({ page }) => {
+  const path = '/deployment/api/convos';
+  await page.route(
+    (url) => url.pathname === path,
+    (route) => route.fulfill({ status: 503 }),
+    {
+      times: 1,
+    },
+  );
+  const failure = page.waitForResponse(
+    (response) => new URL(response.url()).pathname === path && response.status() === 503,
+  );
+  await page.goto('/?theme=parity');
+  await page.getByRole('button', { name: 'Mount chat' }).click();
+  await failure;
+  const history = page.getByRole('region', { name: 'Conversations' });
+  await expect(history.getByRole('button', { name: 'First conversation' })).toBeVisible();
+});
+
+test('retries the failed history cursor without reloading the first page', async ({ page }) => {
+  const first = 'First conversation';
+  const cursors: (string | null)[] = [];
+  let fail = true;
+  await page.route(
+    (url) => url.pathname === '/deployment/api/convos',
+    (route) => {
+      const cursor = new URL(route.request().url()).searchParams.get('cursor');
+      cursors.push(cursor);
+      return cursor && fail ? route.fulfill({ status: 503 }) : route.continue();
+    },
+  );
+  await page.goto('/?theme=parity');
+  await page.getByRole('button', { name: 'Mount chat' }).click();
+  const history = page.getByRole('region', { name: 'Conversations' });
+  await history.getByRole('button', { name: 'Charger davantage' }).click();
+  const retry = history.getByRole('button', { name: 'Réessayer' });
+  await expect(retry).toBeEnabled({ timeout: 15_000 });
+  await expect(history.getByRole('alert')).toBeVisible();
+  await expect(history.getByRole('button', { name: first })).toBeVisible();
+  cursors.length = 0;
+  fail = false;
+  await retry.click();
+  await expect(history.getByRole('button', { name: 'Fixture history' })).toBeVisible();
+  expect(cursors).toEqual(['fixture+next']);
+});
+
+test('drops cached history and cancels pagination when the account changes', async ({ page }) => {
+  const requests: { auth: string | undefined; cursor: string | null }[] = [];
+  let release = () => {};
+  const pending = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  await page.route(
+    (url) => url.pathname === '/deployment/api/convos',
+    async (route) => {
+      const auth = route.request().headers().authorization;
+      const cursor = new URL(route.request().url()).searchParams.get('cursor');
+      requests.push({ auth, cursor });
+      if (cursor) await pending;
+      const first = auth === 'Bearer fixture-first';
+      await route
+        .fulfill({
+          json: {
+            conversations: [
+              {
+                conversationId: first ? 'first' : 'second',
+                title: first ? 'First account' : 'Second account',
+              },
+            ],
+            nextCursor: first && !cursor ? 'first-cursor' : null,
+          },
+        })
+        .catch((error) => {
+          if (!cursor) throw error;
+        });
+    },
+  );
+  await page.goto('/?theme=session');
+  await page.getByRole('button', { name: 'Mount chat' }).click();
+  const first = page.getByRole('button', { name: 'First account' });
+  await expect(first).toBeVisible();
+  const next = page.waitForRequest(
+    (request) => new URL(request.url()).searchParams.get('cursor') === 'first-cursor',
+  );
+  await page.getByRole('button', { name: 'Charger davantage' }).click();
+  const request = await next;
+  const cancelled = page.waitForEvent('requestfailed', (failed) => failed === request);
+  try {
+    await page.getByRole('button', { name: 'Switch account' }).click();
+    await expect(first).toHaveCount(0);
+    await expect(page.getByRole('button', { name: 'Second account' })).toBeVisible();
+    await cancelled;
+  } finally {
+    release();
+  }
+  await page.getByRole('button', { name: 'Switch account' }).click();
+  await expect(first).toBeVisible();
+  expect(requests).toEqual([
+    { auth: 'Bearer fixture-first', cursor: null },
+    { auth: 'Bearer fixture-first', cursor: 'first-cursor' },
+    { auth: 'Bearer fixture-second', cursor: null },
+    { auth: 'Bearer fixture-first', cursor: null },
+  ]);
+});
+
+test('uses the scoped dark foreground for conversation history', async ({ page }) => {
+  await page.emulateMedia({ colorScheme: 'dark' });
+  await page.goto('/?theme=parity');
+  await page.addStyleTag({ content: 'body { color: black; }' });
+  await page.getByRole('button', { name: 'Mount chat' }).click();
+  const scope = page.locator('.librechat');
+  await expect(scope).toHaveClass(/\bdark\b/);
+  await expect(scope).toHaveAttribute('data-theme', 'clickhouse');
+  const color = await scope.evaluate((node) => {
+    const probe = document.createElement('span');
+    probe.style.color = 'rgb(var(--text-primary))';
+    node.append(probe);
+    const color = getComputedStyle(probe).color;
+    probe.remove();
+    return color;
+  });
+  expect(color).not.toBe('rgb(0, 0, 0)');
+  await expect(page.getByRole('region', { name: 'Conversations' })).toHaveCSS('color', color);
+  await expect(page.getByRole('button', { name: 'First conversation' })).toHaveCSS('color', color);
+});
+
+test('sends from the packed composer and reloads tool and MCP cards from history', async ({
+  page,
+}) => {
+  await page.goto('/?theme=parity');
+  await page.getByRole('button', { name: 'Mount chat' }).click();
+  await expect(page.locator('.librechat')).toHaveAttribute('data-theme', 'clickhouse');
+  await page.getByRole('button', { name: 'Charger davantage' }).click();
+  await page.getByRole('button', { name: 'Fixture history' }).click();
+  await expect(page.getByText('Stored reply')).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Fixture history' })).toHaveAttribute(
+    'aria-current',
+    'true',
+  );
+  const field = page.getByRole('textbox', { name: 'Saisie du message' });
+  const send = page.getByTestId('composer-send-button');
+  await field.fill('Send parity');
+  await expect(send).toBeDisabled();
+  await field.press('Enter');
+  await expect(field).toHaveValue('Send parity');
+  await page.getByLabel('Agent', { exact: true }).selectOption('fixture-second');
+  await expect(send).toBeEnabled();
+  for (const chord of ['Shift+Enter', 'Control+Enter', 'Meta+Enter']) {
+    await field.fill('Send parity');
+    await field.press('End');
+    await field.press(chord);
+    await expect(field).toHaveValue('Send parity\n');
+  }
+  await field.fill('Send parity');
+  await expect(field).toHaveValue('Send parity');
+  await page.route(
+    '**/deployment/api/agents/chat/agents',
+    (route) => route.fulfill({ status: 400 }),
+    {
+      times: 1,
+    },
+  );
+  await field.press('Enter');
+  await expect(page.getByRole('alert')).toBeVisible();
+  await expect(field).toHaveValue('Send parity');
+  await expect(field).toBeFocused();
+  await page.keyboard.press('Enter');
+  await expect(send).toBeDisabled();
+  await expect(page.getByText('Streaming fixture reply')).toBeVisible();
+  await expect(page.getByTestId('tool-call')).toContainText('lookup_records');
+  const finish = await page.request.post('/deployment/api/fixture/finish', {
+    headers: {
+      Authorization: 'Bearer fixture-token',
+      'X-Tenant': 'fixture-tenant',
+      'X-LibreChat-Generation-Protocol': '2',
+    },
+    data: {},
+  });
+  expect(finish.ok()).toBe(true);
+  await expect(page.getByText('Reloaded final reply')).toBeVisible();
+  await expect(field).toHaveValue('');
+  await expect(field).toBeFocused();
+  await expect(page.getByTestId('custom-result')).toHaveText('Custom summary');
+  await expect(page.getByRole('region', { name: 'MCP resource' })).toHaveText('Summary resource');
+  await page.reload();
+  await page.getByRole('button', { name: 'Mount chat' }).click();
+  await page.getByRole('button', { name: 'Charger davantage' }).click();
+  await page.getByRole('button', { name: 'Fixture history' }).click();
+  await expect(page.getByText('Reloaded final reply')).toBeVisible();
+  await expect(page.getByRole('region', { name: 'MCP resource' })).toBeVisible();
+});
+
+async function startTranscript(page: Page, earlyAbort = false) {
+  const headers = {
+    Authorization: 'Bearer fixture-token',
+    'X-Tenant': 'fixture-tenant',
+    'X-LibreChat-Generation-Protocol': '2',
+  };
+  const start = await page.request.post('/deployment/api/agents/chat/agents', {
+    headers,
+    data: {
+      conversationId: 'fixture-parity',
+      agent_id: 'fixture-second',
+      text: 'Send parity',
+      parentMessageId: 'prior',
+      fixtureEarlyAbort: earlyAbort,
+      fixtureContext: 'external',
+    },
+  });
+  expect(start.ok()).toBe(true);
+  return headers;
+}
+
+for (const mode of ['HTTP 409', 'SSE final']) {
+  test(`follows a replacement reported by ${mode} and reloads a reconciliation-only final`, async ({
+    page,
+  }) => {
+    const headers = await startTranscript(page);
+    await page.route(
+      '**/deployment/api/agents/chat/status/fixture-parity',
+      (route) =>
+        route.fulfill({ json: { active: true, streamId: 'fixture-parity', createdAt: 2000 } }),
+      { times: 1 },
+    );
+    await page.route(
+      (url) =>
+        url.pathname.endsWith('/stream/fixture-parity') &&
+        url.searchParams.get('generationCreatedAt') === '2000',
+      (route) =>
+        mode === 'HTTP 409'
+          ? route.fulfill({ status: 409, json: { code: 'GENERATION_REPLACED' } })
+          : route.fulfill({
+              contentType: 'text/event-stream',
+              body: `data: ${JSON.stringify({
+                final: true,
+                reconcile: true,
+                reconcileReason: 'generation_replaced',
+                generationCreatedAt: 2000,
+                conversation: { conversationId: 'fixture-parity' },
+              })}\n\n`,
+            }),
+    );
+    await page.route(
+      '**/deployment/api/messages/fixture-parity',
+      (route) => route.fulfill({ status: 503 }),
+      { times: 1 },
+    );
+    await page.goto('/?theme=transcript');
+    await page.getByRole('button', { name: 'Mount chat' }).click();
+    await expect(page.getByText('Stored reply')).toBeVisible();
+    await expect(page.getByText('Streaming fixture reply')).toBeVisible();
+    await expect(page.getByText('Send parity', { exact: true })).toHaveCount(1);
+    const finish = await page.request.post('/deployment/api/fixture/finish?reconcile', {
+      headers,
+      data: {},
+    });
+    expect(finish.ok()).toBe(true);
+    await expect(page.getByText('Reloaded final reply')).toBeVisible();
+  });
+}
+
+test('reloads history when the generation finishes before attachment', async ({ page }) => {
+  let finished = false;
+  await page.route('**/deployment/api/agents/chat/status/fixture-parity', (route) => {
+    finished = true;
+    return route.fulfill({ json: { active: false } });
+  });
+  await page.route('**/deployment/api/messages/fixture-parity', (route) => {
+    if (!finished) return route.continue();
+    return route.fulfill({
+      json: [
+        {
+          conversationId: 'fixture-parity',
+          messageId: 'finished-reply',
+          content: [{ type: 'text', text: 'Reply saved before attachment' }],
+          isCreatedByUser: false,
+        },
+      ],
+    });
+  });
+  await page.goto('/?theme=transcript');
+  await page.getByRole('button', { name: 'Mount chat' }).click();
+  await expect(page.getByText('Reply saved before attachment')).toBeVisible();
+});
+
+test('removes preliminary rows after an early abort', async ({ page }) => {
+  const headers = await startTranscript(page, true);
+  await page.goto('/?theme=transcript');
+  await page.getByRole('button', { name: 'Mount chat' }).click();
+  const prompt = page.getByText('Send parity', { exact: true });
+  await expect(prompt).toBeVisible();
+  const finish = await page.request.post('/deployment/api/fixture/finish', { headers, data: {} });
+  expect(finish.ok()).toBe(true);
+  await expect(prompt).toHaveCount(0);
+  await expect(page.getByText('Stored reply')).toBeVisible();
+});
+
+test('clears an early-aborted first turn when no conversation was saved', async ({ page }) => {
+  const headers = await startTranscript(page, true);
+  let aborted = false;
+  await page.route('**/deployment/api/messages/fixture-parity', (route) =>
+    aborted ? route.fulfill({ status: 404 }) : route.fulfill({ json: [] }),
+  );
+  await page.goto('/?theme=transcript');
+  await page.getByRole('button', { name: 'Mount chat' }).click();
+  const prompt = page.getByText('Send parity', { exact: true });
+  await expect(prompt).toBeVisible();
+  aborted = true;
+  const finish = await page.request.post('/deployment/api/fixture/finish', { headers, data: {} });
+  expect(finish.ok()).toBe(true);
+  await expect(prompt).toHaveCount(0, { timeout: 15_000 });
+  await expect(page.getByRole('alert')).toHaveCount(0);
+});
+
+test('reconciles older saved replies after a recovered stream finishes normally', async ({
+  page,
+}) => {
+  const headers = await startTranscript(page);
+  let finished = false;
+  await page.route('**/deployment/api/messages/fixture-parity', async (route) => {
+    if (!finished) return route.continue();
+    const response = await route.fetch();
+    const messages: object[] = await response.json();
+    await route.fulfill({
+      response,
+      json: [
+        ...messages,
+        {
+          conversationId: 'fixture-parity',
+          messageId: 'previous-generation',
+          content: [{ type: 'text', text: 'Previous generation saved reply' }],
+          isCreatedByUser: false,
+        },
+      ],
+    });
+  });
+  await page.goto('/?theme=transcript');
+  await page.getByRole('button', { name: 'Mount chat' }).click();
+  await expect(page.getByText('Streaming fixture reply')).toBeVisible();
+  finished = true;
+  const finish = await page.request.post('/deployment/api/fixture/finish', { headers, data: {} });
+  expect(finish.ok()).toBe(true);
+  await expect(page.getByText('Reloaded final reply')).toBeVisible();
+  await expect(page.getByText('Previous generation saved reply')).toBeVisible();
+});
+
+test('clears an unsaved first turn when retry missed the abort final', async ({ page }) => {
+  let inactive = false;
+  await page.route('**/deployment/api/messages/fixture-parity', (route) =>
+    inactive ? route.fulfill({ status: 404 }) : route.fulfill({ json: [] }),
+  );
+  await page.route('**/deployment/api/agents/chat/status/fixture-parity', (route) =>
+    route.fulfill({ json: { active: !inactive, streamId: 'fixture-parity', createdAt: 3000 } }),
+  );
+  await page.route(
+    (url) => url.pathname.endsWith('/stream/fixture-parity'),
+    (route) =>
+      route.fulfill({
+        contentType: 'text/event-stream',
+        body: `data: ${JSON.stringify({
+          created: true,
+          message: {
+            messageId: 'unsaved-prompt',
+            conversationId: 'fixture-parity',
+            isCreatedByUser: true,
+            text: 'Unsaved first turn',
+            content: [{ type: 'text', text: 'Unsaved first turn' }],
+          },
+          turn: { responseMessageId: 'unsaved-reply' },
+        })}\n\n`,
+      }),
+  );
+  await page.goto('/?theme=transcript');
+  await page.getByRole('button', { name: 'Mount chat' }).click();
+  const prompt = page.getByText('Unsaved first turn');
+  await expect(prompt).toBeVisible();
+  const retry = page.getByRole('button', { name: 'Réessayer' });
+  await expect(retry).toBeVisible();
+  inactive = true;
+  await retry.click();
+  await expect(prompt).toHaveCount(0, { timeout: 15_000 });
+  await expect(page.getByRole('alert')).toHaveCount(0);
+});
+
+for (const scenario of ['successful reconciliation', 'a reconciliation retry']) {
+  test(`clears the transcript error after ${scenario}`, async ({ page }) => {
+    let failed = false;
+    let unavailable = scenario === 'a reconciliation retry';
+    let refused = 0;
+    await page.route('**/deployment/api/messages/fixture-parity', (route) => {
+      if (failed && unavailable) {
+        refused++;
+        return route.fulfill({ status: 503 });
+      }
+      return route.fulfill({
+        json: failed
+          ? [
+              {
+                conversationId: 'fixture-parity',
+                messageId: 'failed-reply',
+                content: [{ type: 'text', text: 'Saved failure response' }],
+                isCreatedByUser: false,
+              },
+            ]
+          : [],
+      });
+    });
+    await page.route('**/deployment/api/agents/chat/status/fixture-parity', (route) =>
+      route.fulfill({ json: { active: true, streamId: 'fixture-parity', createdAt: 3000 } }),
+    );
+    await page.route(
+      (url) => url.pathname.endsWith('/stream/fixture-parity'),
+      (route) => {
+        failed = true;
+        return route.fulfill({
+          contentType: 'text/event-stream',
+          body: 'event: error\ndata: {"error":"Fixture generation failed"}\n\n',
+        });
+      },
+    );
+    await page.goto('/?theme=transcript');
+    await page.getByRole('button', { name: 'Mount chat' }).click();
+    const retry = page.getByRole('button', { name: 'Réessayer' });
+    const saved = page.getByText('Saved failure response');
+    if (unavailable) {
+      await expect.poll(() => refused).toBeGreaterThan(0);
+      await expect(retry).toBeEnabled({ timeout: 15_000 });
+      await expect(page.getByRole('alert')).toBeVisible();
+      await expect(saved).toHaveCount(0);
+      unavailable = false;
+      await retry.click();
+    }
+    await expect(saved).toBeVisible();
+    await expect(page.getByRole('alert')).toHaveCount(0);
+    await expect(retry).toHaveCount(0);
+  });
+}
+
+for (const terminal of ['a server error', 'a control-only final']) {
+  test(`clears an unsaved first turn after ${terminal}`, async ({ page }) => {
+    let failed = false;
+    await page.route('**/deployment/api/messages/fixture-parity', (route) =>
+      failed ? route.fulfill({ status: 404 }) : route.fulfill({ json: [] }),
+    );
+    await page.route('**/deployment/api/agents/chat/status/fixture-parity', (route) =>
+      route.fulfill({ json: { active: true, streamId: 'fixture-parity', createdAt: 3000 } }),
+    );
+    await page.route(
+      (url) => url.pathname.endsWith('/stream/fixture-parity'),
+      (route) => {
+        failed = true;
+        const created = {
+          created: true,
+          message: {
+            messageId: 'unsaved-failed-prompt',
+            conversationId: 'fixture-parity',
+            isCreatedByUser: true,
+            text: 'Unsaved failed prompt',
+            content: [{ type: 'text', text: 'Unsaved failed prompt' }],
+          },
+          turn: { responseMessageId: 'unsaved-failed-reply' },
+        };
+        const ending =
+          terminal === 'a server error'
+            ? 'event: error\ndata: {"error":"Fixture generation failed"}'
+            : `data: ${JSON.stringify({
+                final: true,
+                reconcile: true,
+                reconcileReason: 'terminal_payload_missing',
+                terminalStatus: 'aborted',
+                conversation: { conversationId: 'fixture-parity' },
+              })}`;
+        return route.fulfill({
+          contentType: 'text/event-stream',
+          body: `data: ${JSON.stringify(created)}\n\n${ending}\n\n`,
+        });
+      },
+    );
+    const absent = page.waitForResponse(
+      (response) =>
+        new URL(response.url()).pathname === '/deployment/api/messages/fixture-parity' &&
+        response.status() === 404,
+    );
+    await page.goto('/?theme=transcript');
+    await page.getByRole('button', { name: 'Mount chat' }).click();
+    await absent;
+    await expect(page.getByText('Unsaved failed prompt')).toHaveCount(0, { timeout: 15_000 });
+    await expect(page.getByRole('button', { name: 'Réessayer' })).toHaveCount(0);
+  });
+}
+
+test('rechecks status when a replacement leaves no saved conversation', async ({ page }) => {
+  let replaced = false;
+  let probes = 0;
+  await page.route('**/deployment/api/messages/fixture-parity', (route) =>
+    replaced ? route.fulfill({ status: 404 }) : route.fulfill({ json: [] }),
+  );
+  await page.route('**/deployment/api/agents/chat/status/fixture-parity', (route) => {
+    probes++;
+    return route.fulfill({
+      json: { active: !replaced, streamId: 'fixture-parity', createdAt: 3000 },
+    });
+  });
+  await page.route(
+    (url) => url.pathname.endsWith('/stream/fixture-parity'),
+    (route) => {
+      replaced = true;
+      return route.fulfill({
+        contentType: 'text/event-stream',
+        body: `data: ${JSON.stringify({
+          final: true,
+          reconcile: true,
+          reconcileReason: 'generation_replaced',
+          conversation: { conversationId: 'fixture-parity' },
+        })}\n\n`,
+      });
+    },
+  );
+  await page.goto('/?theme=transcript');
+  await page.getByRole('button', { name: 'Mount chat' }).click();
+  await expect.poll(() => probes, { timeout: 15_000 }).toBe(2);
+  await expect(page.getByRole('alert')).toHaveCount(0);
+});

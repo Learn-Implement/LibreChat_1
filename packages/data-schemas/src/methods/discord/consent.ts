@@ -1,0 +1,540 @@
+import { z } from 'zod';
+import { randomUUID } from 'node:crypto';
+import { channelSnowflakeSchema } from 'librechat-data-provider';
+import type { ConsentRecord } from '~/models/discord/consent';
+import { createApplicationModel } from '~/models/discord/application';
+import { createConsentModel } from '~/models/discord/consent';
+import { createChannelIndexGate } from '../channelIndexes';
+import { finishDiscordConfirmation } from './confirmation';
+import { active, tenant } from './authority';
+import { readServerTime } from './clock';
+
+const destination = z.strictObject({
+  applicationId: channelSnowflakeSchema,
+  guildId: channelSnowflakeSchema,
+  installationId: z.uuid(),
+  installationOwner: z.string().regex(/^[a-f0-9]{24}$/i),
+  applicationOwner: z.string().regex(/^[a-f0-9]{24}$/i),
+  channelId: channelSnowflakeSchema,
+  actorId: channelSnowflakeSchema,
+  bindingRevision: z.uuid(),
+  registrationGeneration: z.uuid(),
+});
+const digest = z.string().regex(/^[a-f0-9]{64}$/);
+export interface DiscordConsentDestination {
+  applicationId: string;
+  guildId: string;
+  installationId: string;
+  installationOwner: string;
+  applicationOwner: string;
+  channelId: string;
+  actorId: string;
+  bindingRevision: string;
+  registrationGeneration: string;
+}
+type PersonalConsent = Pick<
+  ConsentRecord,
+  | 'linkId'
+  | 'revision'
+  | 'state'
+  | 'expiresAt'
+  | 'applicationId'
+  | 'guildId'
+  | 'installationId'
+  | 'channelId'
+  | 'actorId'
+  | 'bindingRevision'
+>;
+interface Worker {
+  eventId: string;
+  leaseUntil: Date;
+}
+function parseWorker(fence: Worker): { eventId: string; leaseUntil: Date } {
+  return {
+    eventId: channelSnowflakeSchema.parse(fence.eventId),
+    leaseUntil: z.date().parse(fence.leaseUntil),
+  };
+}
+const majority = { w: 'majority', j: true } as const;
+const listed = { $in: ['accepted', 'active', 'revoked'] as Array<ConsentRecord['state']> };
+const fields =
+  'linkId revision state expiresAt applicationId guildId installationId channelId actorId bindingRevision';
+const objectId = z.string().regex(/^[a-f0-9]{24}$/);
+const bound = z.number().int().min(1).max(1000);
+
+export function createDiscordConsentStorage(db: typeof import('mongoose')) {
+  const model = createConsentModel(db);
+  const ready = createChannelIndexGate(() => [model]);
+  const scope = () => ({ tenantId: tenant() ?? null });
+  const locate = (value: DiscordConsentDestination) => ({
+    ...scope(),
+    ...destination.parse(value),
+  });
+  return {
+    async actor(value: DiscordConsentDestination): Promise<ConsentRecord | null> {
+      const { registrationGeneration, ...key } = locate(value);
+      const [row, now] = await Promise.all([
+        model
+          .findOne({
+            ...key,
+            $or: [
+              { state: 'active' },
+              { state: { $in: ['pending', 'accepted'] }, registrationGeneration },
+            ],
+          })
+          .read('primary')
+          .lean(),
+        readServerTime(db),
+      ]);
+      return row && row.expiresAt > now && (!row.userId || (await active(db, row.userId, tenant())))
+        ? row
+        : null;
+    },
+    async ticket(
+      ticketHash: string,
+      current: (row: ConsentRecord) => Promise<boolean>,
+    ): Promise<ConsentRecord | null> {
+      const [row, now] = await Promise.all([
+        model
+          .findOne({
+            ...scope(),
+            ticketHash: digest.parse(ticketHash),
+            state: { $in: ['pending', 'accepted', 'staged'] },
+          })
+          .read('primary')
+          .lean(),
+        readServerTime(db),
+      ]);
+      return row && row.expiresAt > now && (await current(row)) ? row : null;
+    },
+    async issue(
+      value: DiscordConsentDestination,
+      fence: Worker,
+      input: { ticketHash: string; linkId: string; expiresAt: Date },
+    ): Promise<ConsentRecord | null> {
+      const current = locate(value);
+      const { bindingRevision, registrationGeneration, ...key } = current;
+      const worker = parseWorker(fence);
+      const ticketHash = digest.parse(input.ticketHash);
+      const linkId = z.uuid().parse(input.linkId);
+      const expiresAt = z.date().parse(input.expiresAt);
+      await ready();
+      // Insert only an empty, expiring slot. Publication checks database time even for the first ticket.
+      try {
+        await model.updateOne(
+          key,
+          {
+            $setOnInsert: {
+              bindingRevision,
+              registrationGeneration,
+              linkId,
+              state: 'empty',
+              ticketHash,
+              revision: randomUUID(),
+              issuedBy: worker.eventId,
+              expiresAt,
+            },
+          },
+          { upsert: true, writeConcern: majority },
+        );
+      } catch (error) {
+        if (!(error instanceof db.mongo.MongoServerError) || error.code !== 11000) throw error;
+      }
+      const [row, readNow] = await Promise.all([
+        model.findOne(key).read('primary').lean(),
+        readServerTime(db),
+      ]);
+      if (!row || BigInt(row.issuedBy) > BigInt(worker.eventId)) return null;
+      if (
+        row.issuedBy === worker.eventId &&
+        !(row.expiresAt > readNow && worker.leaseUntil > readNow)
+      )
+        return null;
+      const [applicationOwner, installationOwner, publishNow] = await Promise.all([
+        active(db, value.applicationOwner, tenant()),
+        value.applicationOwner === value.installationOwner
+          ? true
+          : active(db, value.installationOwner, tenant()),
+        readServerTime(db),
+      ]);
+      if (!applicationOwner || !installationOwner) {
+        if (row.state === 'empty')
+          await model.deleteOne(
+            { ...key, revision: row.revision, state: 'empty' },
+            { writeConcern: majority },
+          );
+        return null;
+      }
+      if (row.issuedBy === worker.eventId && row.state !== 'empty')
+        return row.bindingRevision === bindingRevision &&
+          row.registrationGeneration === registrationGeneration &&
+          row.state !== 'revoked'
+          ? row
+          : null;
+      if (!(worker.leaseUntil > publishNow && expiresAt > publishNow)) return null;
+      return model
+        .findOneAndUpdate(
+          {
+            ...key,
+            revision: row.revision,
+            $or: [
+              { state: { $in: ['empty', 'pending', 'revoked'] } },
+              { bindingRevision: { $ne: bindingRevision } },
+              { state: { $ne: 'active' }, registrationGeneration: { $ne: registrationGeneration } },
+              { expiresAt: { $lte: publishNow } },
+            ],
+          },
+          {
+            $set: {
+              state: 'pending',
+              bindingRevision,
+              registrationGeneration,
+              ticketHash,
+              issuedBy: worker.eventId,
+              expiresAt,
+              revision: randomUUID(),
+            },
+            $unset: {
+              userId: '',
+              label: '',
+              confirmationHash: '',
+              confirmedBy: '',
+              acceptedFrom: '',
+            },
+          },
+          { returnDocument: 'after', writeConcern: majority },
+        )
+        .lean();
+    },
+    async accept(
+      input: {
+        ticketHash: string;
+        revision: string;
+        userId: string;
+        label: string;
+        confirmationHash: string;
+      },
+      permitted: (row: ConsentRecord) => Promise<boolean>,
+    ): Promise<ConsentRecord | null> {
+      const key = {
+        ...scope(),
+        ticketHash: digest.parse(input.ticketHash),
+        revision: z.uuid().parse(input.revision),
+      };
+      if (!db.isValidObjectId(input.userId)) return null;
+      const confirmationHash = digest.parse(input.confirmationHash);
+      const label = z.string().min(1).max(200).parse(input.label);
+      const stageNow = await readServerTime(db);
+      const stage = await model
+        .findOneAndUpdate(
+          {
+            ...key,
+            state: { $in: ['pending', 'staged'] },
+            $or: [{ state: 'pending' }, { userId: input.userId }],
+            expiresAt: { $gt: stageNow },
+          },
+          { $set: { state: 'staged', userId: input.userId } },
+          { returnDocument: 'after', writeConcern: majority },
+        )
+        .lean();
+      if (!stage) {
+        const [accepted, retryNow] = await Promise.all([
+          model
+            .findOne({
+              ...scope(),
+              ticketHash: key.ticketHash,
+              acceptedFrom: key.revision,
+              userId: input.userId,
+              confirmationHash,
+              state: 'accepted',
+            })
+            .read('primary')
+            .lean(),
+          readServerTime(db),
+        ]);
+        return accepted &&
+          accepted.expiresAt > retryNow &&
+          (await active(db, input.userId, tenant())) &&
+          (await permitted(accepted))
+          ? accepted
+          : null;
+      }
+      const staged = { ...key, state: 'staged' as const, userId: input.userId };
+      const release = () =>
+        model.updateOne(
+          staged,
+          { $set: { state: 'pending' }, $unset: { userId: '' } },
+          { writeConcern: majority },
+        );
+      try {
+        if ((await active(db, input.userId, tenant())) && (await permitted(stage))) {
+          const acceptNow = await readServerTime(db);
+          return await model
+            .findOneAndUpdate(
+              { ...staged, expiresAt: { $gt: acceptNow } },
+              {
+                $set: {
+                  state: 'accepted',
+                  label,
+                  confirmationHash,
+                  acceptedFrom: key.revision,
+                  revision: randomUUID(),
+                },
+              },
+              { returnDocument: 'after', writeConcern: majority },
+            )
+            .lean();
+        }
+      } catch (error) {
+        try {
+          await release();
+        } catch {
+          // A retry by the same browser user can recover the staged ticket.
+        }
+        throw error;
+      }
+      await release();
+      return null;
+    },
+    async confirm(
+      value: DiscordConsentDestination,
+      fence: Worker,
+      input: { referenceHash: string; revision: string; expiresAt: Date },
+    ): Promise<ConsentRecord | null> {
+      const current = locate(value);
+      const worker = parseWorker(fence);
+      const referenceHash = digest.parse(input.referenceHash);
+      const [row, readNow] = await Promise.all([
+        model
+          .findOne({ ...current, confirmationHash: referenceHash })
+          .read('primary')
+          .lean(),
+        readServerTime(db),
+      ]);
+      if (
+        !row ||
+        !(row.expiresAt > readNow) ||
+        !row.userId ||
+        !(await active(db, row.userId, tenant()))
+      )
+        return null;
+      if (row.state === 'active' && row.confirmedBy === worker.eventId) return row;
+      if (row.state !== 'accepted' || row.revision !== z.uuid().parse(input.revision)) return null;
+      const applications = createApplicationModel(db);
+      const partition = { ...scope(), _id: current.applicationId };
+      const confirmExpiresAt = z.date().parse(input.expiresAt);
+      const filter = {
+        ...partition,
+        registrationChange: { $exists: false },
+        pendingUntil: { $exists: false },
+        'registration.status.state': 'registered',
+        $expr: {
+          $and: [
+            { $eq: ['$registration.revision', '$revision'] },
+            {
+              $eq: [
+                { $ifNull: ['$registration.generation', '$registration.token'] },
+                current.registrationGeneration,
+              ],
+            },
+          ],
+        },
+      };
+      let epoch = row.confirmationEpoch ?? 0;
+      for (;;) {
+        const loopNow = await readServerTime(db);
+        if (!(worker.leaseUntil > loopNow)) return null;
+        const receipt = {
+          token: randomUUID(),
+          linkId: row.linkId,
+          generation: current.registrationGeneration,
+          revision: row.revision,
+          epoch,
+          eventId: worker.eventId,
+          leaseUntil: worker.leaseUntil,
+          expiresAt: confirmExpiresAt,
+        };
+        const admitted = await applications.updateOne(
+          { ...filter, confirmation: { $exists: false } },
+          { $set: { confirmation: receipt } },
+          { writeConcern: majority },
+        );
+        if (admitted.modifiedCount) {
+          await finishDiscordConfirmation(db, partition, receipt);
+          break;
+        }
+        const previous = await applications
+          .findOne(filter)
+          .select('+confirmation')
+          .read('primary')
+          .lean();
+        if (!previous) return null;
+        if (previous.confirmation)
+          await finishDiscordConfirmation(db, partition, previous.confirmation);
+        const refreshed = await model
+          .findOne({ ...current, linkId: row.linkId, revision: row.revision, state: 'accepted' })
+          .select('confirmationEpoch')
+          .read('primary')
+          .lean();
+        if (!refreshed) break;
+        epoch = refreshed.confirmationEpoch ?? 0;
+      }
+      const [confirmed, finalNow] = await Promise.all([
+        model
+          .findOne({
+            ...current,
+            linkId: row.linkId,
+            userId: row.userId,
+            state: 'active',
+            confirmedBy: worker.eventId,
+          })
+          .read('primary')
+          .lean(),
+        readServerTime(db),
+      ]);
+      return confirmed && confirmed.expiresAt > finalNow ? confirmed : null;
+    },
+    async personal(userId: string): Promise<PersonalConsent[]> {
+      return model
+        .find({ ...scope(), userId, state: listed })
+        .select(fields + ' -_id')
+        .read('primary')
+        .lean();
+    },
+    /** Keyset page by `_id`; `next` is the last returned row's id when more rows follow. */
+    async page(
+      userId: string,
+      input: { after?: string; limit: number },
+    ): Promise<{ rows: PersonalConsent[]; next: string | null }> {
+      const limit = bound.parse(input.limit);
+      const after = input.after === undefined ? undefined : objectId.parse(input.after);
+      const found = await model
+        .find({
+          ...scope(),
+          userId,
+          state: listed,
+          ...(after && { _id: { $gt: new db.Types.ObjectId(after) } }),
+        })
+        .sort({ _id: 1 })
+        .limit(limit + 1)
+        .select(fields)
+        .read('primary')
+        .lean();
+      const page = found.slice(0, limit);
+      return {
+        rows: page.map(({ _id, ...row }) => row),
+        next: found.length > limit ? String(page[page.length - 1]._id) : null,
+      };
+    },
+    /**
+     * Stored counts over every row: `attention` is the unexpired accepted rows waiting for a
+     * code. Whether a live row is usable is the caller's rule; it reads them through `live`.
+     */
+    async tally(userId: string): Promise<{ total: number; active: number; attention: number }> {
+      const now = await readServerTime(db);
+      const owner = { ...scope(), userId };
+      const [total, active, attention] = await Promise.all([
+        model.countDocuments({ ...owner, state: listed }).read('primary'),
+        model
+          .countDocuments({ ...owner, state: 'active', expiresAt: { $gt: now } })
+          .read('primary'),
+        model
+          .countDocuments({ ...owner, state: 'accepted', expiresAt: { $gt: now } })
+          .read('primary'),
+      ]);
+      return { total, active, attention };
+    },
+    /** Keyset page of the user's unexpired active rows by `_id`, for a caller's health check. */
+    async live(
+      userId: string,
+      input: { after?: string; limit: number },
+    ): Promise<{ rows: PersonalConsent[]; next: string | null }> {
+      const limit = bound.parse(input.limit);
+      const after = input.after === undefined ? undefined : objectId.parse(input.after);
+      const now = await readServerTime(db);
+      const found = await model
+        .find({
+          ...scope(),
+          userId,
+          state: 'active',
+          expiresAt: { $gt: now },
+          ...(after && { _id: { $gt: new db.Types.ObjectId(after) } }),
+        })
+        .sort({ _id: 1 })
+        .limit(limit + 1)
+        .select(fields)
+        .read('primary')
+        .lean();
+      const page = found.slice(0, limit);
+      return {
+        rows: page.map(({ _id, ...row }) => row),
+        next: found.length > limit ? String(page[page.length - 1]._id) : null,
+      };
+    },
+    /** One keyset batch of the user's unexpired active rows, after the `after` id when given. */
+    async revocable(
+      userId: string,
+      limit: number,
+      after?: string,
+    ): Promise<Array<{ id: string; revision: string }>> {
+      const now = await readServerTime(db);
+      const start = after === undefined ? undefined : objectId.parse(after);
+      const rows = await model
+        .find({
+          ...scope(),
+          userId,
+          state: 'active',
+          expiresAt: { $gt: now },
+          ...(start && { _id: { $gt: new db.Types.ObjectId(start) } }),
+        })
+        .sort({ _id: 1 })
+        .limit(bound.parse(limit))
+        .select('_id revision')
+        .read('primary')
+        .lean();
+      return rows.map((row) => ({ id: String(row._id), revision: row.revision }));
+    },
+    /** Revokes only the exact (id, revision) snapshot; rows created or renewed since are not matched. */
+    async revokeMany(
+      userId: string,
+      rows: Array<{ id: string; revision: string }>,
+    ): Promise<number> {
+      if (!rows.length) return 0;
+      const result = await model.updateMany(
+        {
+          ...scope(),
+          userId,
+          state: { $in: ['accepted', 'active'] },
+          $or: rows.map((row) => ({
+            _id: new db.Types.ObjectId(objectId.parse(row.id)),
+            revision: z.uuid().parse(row.revision),
+          })),
+        },
+        {
+          $set: { state: 'revoked', revision: randomUUID() },
+          $unset: { confirmationHash: '', confirmedBy: '', acceptedFrom: '', label: '' },
+        },
+        { writeConcern: majority },
+      );
+      return result.modifiedCount;
+    },
+    async revoke(userId: string, linkId: string, revision: string): Promise<string | null> {
+      const next = randomUUID();
+      const result = await model.updateOne(
+        {
+          ...scope(),
+          linkId: z.uuid().parse(linkId),
+          userId,
+          revision: z.uuid().parse(revision),
+          state: { $in: ['accepted', 'active'] },
+        },
+        {
+          $set: { state: 'revoked', revision: next },
+          $unset: { confirmationHash: '', confirmedBy: '', acceptedFrom: '', label: '' },
+        },
+        { writeConcern: majority },
+      );
+      return result.modifiedCount === 1 ? next : null;
+    },
+  };
+}
