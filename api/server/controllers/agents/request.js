@@ -35,7 +35,6 @@ const {
   recoverTurnMessageReference,
   filterPersistableAbortContent,
   createChatFinalization,
-  sessionMessageCapability,
   decrementPendingRequest,
   sanitizeMessageForTransmit,
   checkAndIncrementPendingRequest,
@@ -1900,7 +1899,6 @@ async function continueRequest({
         // quotes into the injected turn. Admission on another replica must
         // not store/acknowledge quotes an older owner would drop.
         steerQuotesCapable: true,
-        ...sessionMessageCapability(generationProtocolVersion),
         // Persist the originating agent so a HITL resume can refuse to rebuild this
         // paused run on a different agent (see resume.js).
         agent_id: endpointOption.agent_id ?? req.body?.agent_id,
@@ -1950,6 +1948,11 @@ async function continueRequest({
         userMessage: preliminaryUserMessage,
       },
     };
+    const claimedConversation = await dispatch.claim(
+      userId,
+      conversationId,
+      effectiveConversationId,
+    );
     const job = await dispatch.createJob(streamId, userId, conversationId, jobOptions, () => ({
       agentId: endpointOption.agent_id,
       parentMessageId,
@@ -1957,7 +1960,8 @@ async function continueRequest({
       retentionMode: req.config?.interfaceConfig?.retentionMode,
     }));
     streamId = dispatch.streamId(job, streamId);
-    occurrence.attach(job.metadata);
+    occurrence.attach(job.metadata, claimedConversation);
+    dispatch.attach(job.abortController);
     startupTelemetry?.mark('job_created');
     generationProtocolVersion = negotiateExistingGenerationProtocol(req, job);
     jobCreatedAt = job.createdAt; // Capture creation time to detect job replacement
@@ -2029,6 +2033,7 @@ async function continueRequest({
       createdAt: jobCreatedAt,
       provider: providerExecutionId,
       signal: job.abortController.signal,
+      assertClaim: dispatch.assertClaim,
       failure: {
         req,
         read: () => ({
@@ -2390,6 +2395,7 @@ async function continueRequest({
     // this job on the same conversationId before acting on it.
     client.jobCreatedAt = jobCreatedAt;
     client.providerExecutionId = providerExecutionId;
+    client.generationProtocolVersion = generationProtocolVersion;
 
     handoffTurn?.announce(verifiedInitialAgentId, sendGenerationStarted);
 
@@ -2780,6 +2786,7 @@ async function continueRequest({
             );
           }
         }
+        const invoke = () => dispatch.invoke(() => client.sendMessage(text, messageOptions));
         const readAppliedEventAction = () =>
           eventActorActionRecorder.read() ??
           (internalDetachedAction?.status === 'succeeded'
@@ -2837,7 +2844,7 @@ async function continueRequest({
                 client.eventActorCheckpointId = actorContext.checkpointId;
                 client.eventActorInvocationId = actorContext.invocationId;
                 client.eventActorContinuation = actorContext.continuation;
-                return client.sendMessage(text, messageOptions);
+                return invoke();
               },
               readAppliedAction: readAppliedEventAction,
               readSuspension: () =>
@@ -2865,7 +2872,7 @@ async function continueRequest({
                 client.eventActorCheckpointId = actorContext.checkpointId;
                 client.eventActorInvocationId = actorContext.invocationId;
                 client.eventActorContinuation = actorContext.continuation;
-                return client.sendMessage(text, messageOptions);
+                return invoke();
               },
               readAppliedAction: readAppliedEventAction,
               readSuspension: () =>
@@ -2892,7 +2899,7 @@ async function continueRequest({
                       { agentEventLegacyTurnToken: token },
                       jobCreatedAt,
                     ),
-                  invoke: () => client.sendMessage(text, messageOptions),
+                  invoke,
                 },
               },
               {
@@ -2904,6 +2911,7 @@ async function continueRequest({
               },
             )
           : undefined;
+        dispatch.assertClaim();
         const sendPromise = eventActorTurn
           ? eventActorTurn.run().then(async ({ adapter, value, execution }) => {
               if (adapter !== 'checkpoint') {
@@ -2942,7 +2950,7 @@ async function continueRequest({
               });
               return value;
             })
-          : client.sendMessage(text, messageOptions);
+          : invoke();
 
         occurrence.trackResponse(sendPromise);
 
@@ -3602,9 +3610,9 @@ async function continueRequest({
     };
 
     // Start generation and handle any unhandled errors
-    void occurrence
-      .save(startGeneration)
-      .catch(async (err) => {
+    void dispatch.launch(
+      () => occurrence.save(startGeneration),
+      async (err) => {
         logger.error(
           '[ResumableAgentController] Unhandled error in background generation',
           getSafeErrorMetadata(err),
@@ -3646,21 +3654,18 @@ async function continueRequest({
         } finally {
           disposeBackgroundClient();
         }
-      })
-      .finally(async () => {
-        /** The title is the conversation's own task now: follow-up turns waiting on this
-         *  provider's drain never wait for it. */
-        await title?.release();
-        await dispatch.finish(scheduleOwner(), occurrence, disconnectSnapshots, () =>
-          finalization.drain(releaseEventChildLease),
-        );
-      })
-      .catch((drainError) => {
-        logger.warn(
-          '[ResumableAgentController] Failed to record completed provider drain',
-          drainError,
-        );
-      });
+      },
+      () => ({
+        owner: scheduleOwner(),
+        writer: occurrence,
+        snapshots: disconnectSnapshots,
+        drain: async () => {
+          await title?.release();
+          await finalization.drain(releaseEventChildLease);
+        },
+      }),
+      logger,
+    );
   } catch (error) {
     void title?.release();
     logGenerationStartFailure(error, {
@@ -3818,6 +3823,8 @@ async function continueRequest({
     }
     await dispatch.finishInitialization(scheduleOwner(), occurrence, disconnectSnapshots, logger);
     await releaseEventChildLease?.();
+  } finally {
+    await dispatch.releaseForeground();
   }
 }
 

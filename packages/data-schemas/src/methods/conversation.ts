@@ -68,6 +68,7 @@ import { isAgentFadingTier, isAgentFadingTierEntries } from '~/utils/fading';
 import { isCompactionSemanticIndexProjection } from '~/types/compaction';
 import { withoutMeiliIndexing } from '~/models/plugins/mongoMeili';
 import { prepareSubagentContentDeletion } from './subagentContent';
+import { allowsLegacyProjection } from '~/common/legacySearch';
 import { tenantSafeBulkWrite } from '~/utils/tenantBulkWrite';
 import { holdFiles, holdRows, holdScope } from './fileHolds';
 import { createConversationRetention } from './retention';
@@ -603,6 +604,10 @@ export interface ConversationMethods {
     conversationId: string,
     options?: ConversationProjection,
   ): Promise<IConversation | null>;
+  getSessionStartState(
+    user: string,
+    conversationId: string,
+  ): Promise<Pick<IConversation, 'sessionStarted' | 'isTemporary' | 'expiredAt'> | null>;
   getConvoForDisplay(
     user: string,
     conversationId: string,
@@ -983,6 +988,13 @@ export function createConversationMethods(
       logger.error('[getConvo] Error getting single conversation', error);
       throw new Error('Error getting single conversation');
     }
+  }
+
+  async function getSessionStartState(user: string, conversationId: string) {
+    const Conversation = mongoose.models.Conversation as Model<IConversation>;
+    return Conversation.findOne({ user, conversationId })
+      .select('sessionStarted isTemporary expiredAt -_id')
+      .lean<Pick<IConversation, 'sessionStarted' | 'isTemporary' | 'expiredAt'>>();
   }
 
   /** Expose the history-edit capability without returning private actor state to the browser. */
@@ -4241,16 +4253,21 @@ export function createConversationMethods(
         const [convoResults, messageHits] = await Promise.all([
           Conversation.meiliSearch(search, searchParams),
           deps?.searchMessages
-            ? deps.searchMessages(search, searchParams).then(
-                (results) => (Array.isArray(results.hits) ? results.hits : []),
-                (error) => {
-                  logger.error(
-                    '[getConvosByCursor] Message search failed, using title matches only',
-                    error,
-                  );
-                  return [];
-                },
-              )
+            ? deps
+                .searchMessages(search, {
+                  ...searchParams,
+                  attributesToRetrieve: ['messageId', 'conversationId'],
+                })
+                .then(
+                  (results) => (Array.isArray(results.hits) ? results.hits : []),
+                  (error) => {
+                    logger.error(
+                      '[getConvosByCursor] Message search failed, using title matches only',
+                      error,
+                    );
+                    return [];
+                  },
+                )
             : [],
         ]);
         const matchingIds = new Set<string>();
@@ -4259,9 +4276,41 @@ export function createConversationMethods(
             matchingIds.add(hit.conversationId);
           }
         }
-        for (const hit of messageHits) {
-          if (typeof hit.conversationId === 'string') {
-            matchingIds.add(hit.conversationId);
+        const pairs = new Map<string, Set<string>>();
+        for (const { messageId, conversationId } of messageHits) {
+          if (
+            typeof messageId !== 'string' ||
+            typeof conversationId !== 'string' ||
+            matchingIds.has(conversationId)
+          )
+            continue;
+          const ids = pairs.get(messageId) ?? new Set<string>();
+          ids.add(conversationId);
+          pairs.set(messageId, ids);
+        }
+        if (pairs.size) {
+          try {
+            const messages = await mongoose
+              .model<IMessage>('Message')
+              .find({
+                user,
+                messageId: { $in: [...pairs.keys()] },
+                ...buildRetentionVisibilityFilter<IMessage>(),
+                subagentTask: { $exists: false },
+              })
+              .select('messageId conversationId privacyRevision finish_reason -_id')
+              .read('primary')
+              .lean();
+            for (const row of messages) {
+              if (
+                pairs.get(row.messageId)?.has(row.conversationId) &&
+                allowsLegacyProjection(row)
+              ) {
+                matchingIds.add(row.conversationId);
+              }
+            }
+          } catch {
+            logger.warn('[getConvosByCursor] Message hydration failed, using title matches only');
           }
         }
         if (!matchingIds.size) {
@@ -5330,6 +5379,7 @@ export function createConversationMethods(
     getConvosByCursor,
     getConvosQueried,
     getConvo,
+    getSessionStartState,
     getConvoTitleState,
     getConvoForDisplay,
     getSubagentThreadForParent,

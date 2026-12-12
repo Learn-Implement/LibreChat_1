@@ -152,11 +152,6 @@
       "count": 2
     }
   },
-  "client/src/components/Chat/approval/Review.tsx": {
-    "shadcn/no-restyle": {
-      "count": 5
-    }
-  },
   "client/src/components/Conversations/ChatFilterMenu.tsx": {
     "design/disabled-recipe": {
       "count": 3
@@ -437,11 +432,6 @@
   },
   "client/src/components/Sharing/PeoplePicker/SearchPicker.tsx": {
     "shadcn/no-inline-styles": {
-      "count": 1
-    }
-  },
-  "client/src/components/Sharing/PeoplePickerAdminSettings.tsx": {
-    "shadcn/no-restyle": {
       "count": 1
     }
   },

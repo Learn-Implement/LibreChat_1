@@ -205,6 +205,7 @@ export const DEPLOYMENT_ONLY_CONFIG_PATHS: Readonly<Record<string, DeploymentOnl
   'telemetry.productTracking': 'operator',
   clientLimits: 'operator',
   'fileConfig.pdfPageCount': 'operator',
+  'endpoints.agents.responsesToolSchemaLimits': 'operator',
   rateLimits: 'operator',
   twoFactor: 'operator',
   cloudfront: 'operator',
@@ -222,8 +223,11 @@ export const DEPLOYMENT_ONLY_CONFIG_PATHS: Readonly<Record<string, DeploymentOnl
   'registration.openidDiscovery': 'startup',
   'registration.bootstrap': 'operator',
   'registration.oauthStateTtlMs': 'startup',
+  'server.readiness.checks.redis': 'startup',
+  'server.readiness.checks.oidc': 'startup',
   'registration.samlPendingRequests': 'startup',
   'endpoints.agents.sessionReadBudgets': 'operator',
+  'endpoints.agents.sessionRunBudget': 'operator',
   'endpoints.agents.subagentActivity': 'startup',
   'endpoints.agents.eventDriven': 'startup',
   'endpoints.agents.events': 'operator',
@@ -1076,7 +1080,8 @@ export const baseEndpointSchema = z.object({
   /**
    * Send a deterministic `prompt_cache_key` derived from the agent's stable prefix (instructions,
    * tools, delegation and handoff tools, output format, API mode) on first-party OpenAI and Azure
-   * OpenAI. Ignored elsewhere: a gateway or custom endpoint shares the request shape but not the
+   * OpenAI, and on xAI's own host (`api.x.ai`, Chat Completions) for a custom endpoint. Ignored
+   * elsewhere: a gateway, OpenRouter or other custom endpoint shares the request shape but not the
    * caching contract. Disabled unless set to `true`.
    */
   promptCacheKey: z.boolean().optional(),
@@ -1422,6 +1427,15 @@ export const discordChannelConfigSchema = z
         readsPerMinute: z.number().int().min(0).max(600).default(0),
         writesPerMinute: z.number().int().min(0).max(600).default(0),
         metadataCacheMs: z.number().int().min(0).max(60_000).default(0),
+      })
+      .strict()
+      .prefault({}),
+    /** How `/link` proves that the Discord member and the browser user are the same person. */
+    linking: z
+      .object({
+        mode: z.enum(['oauth', 'modal_pin']).default('oauth'),
+        proofLifetimeMs: z.number().int().min(60_000).max(3_600_000).default(300_000),
+        pinAttempts: z.number().int().min(1).max(10).default(5),
       })
       .strict()
       .prefault({}),
@@ -2172,6 +2186,13 @@ export const agentBuilderConfigSchema = z
 
 export type TAgentBuilderConfig = z.infer<typeof agentBuilderConfigSchema>;
 
+/** Deployment ceilings keep recursive parsing and hashing bounded even when tuned. */
+export const responsesToolSchemaLimitsSchema = z.object({
+  maxValues: z.number().int().min(1).max(100_000).default(50_000),
+  maxDepth: z.number().int().min(1).max(96).default(64),
+});
+export type ResponsesToolSchemaLimits = z.infer<typeof responsesToolSchemaLimitsSchema>;
+
 export const agentsEndpointSchema = baseEndpointSchema
   .omit({ baseURL: true })
   .merge(
@@ -2327,6 +2348,8 @@ export const agentsEndpointSchema = baseEndpointSchema
           }),
         ])
         .default(DEFAULT_REDIS_GENERATION_LEASE),
+      /** Aggregate parameter schema size and maximum nesting for Responses function tools. */
+      responsesToolSchemaLimits: responsesToolSchemaLimitsSchema.optional(),
       /** Graph steps an agent run may take; a run with fewer than 1 cannot take a step. */
       recursionLimit: z.number().int().min(1).optional(),
       disableBuilder: z.boolean().optional().default(false),
@@ -2455,8 +2478,11 @@ export const agentsEndpointSchema = baseEndpointSchema
       subagentSelfNesting: z.boolean().optional().default(true),
       /** Let signed-in tenant owners inspect persisted agent sessions from chat. */
       sessionReads: z.boolean().optional().default(false),
-      sessionSend: z.boolean().optional().default(true),
+      /** Opt in to owner-approved delivery between saved agent chats. */
+      sessionSend: z.boolean().optional().default(false),
       sessionStart: z.boolean().optional().default(true),
+      /** Hard ceiling in billing credits for supported session recipient runs. Omitted means off. */
+      sessionRunBudget: z.number().int().positive().max(Number.MAX_SAFE_INTEGER).optional(),
       /** Operator budgets for enabled reads; omission preserves the built-in limits. */
       sessionReadBudgets: sessionReadBudgetsSchema.optional(),
       /** Live replay retention, publication recovery and process-local cache budgets. */
@@ -4026,6 +4052,7 @@ const mcpServersSchema = z
     use: z.boolean().optional(),
     create: z.boolean().optional(),
     share: z.boolean().optional(),
+    shareGroups: z.boolean().optional(),
     public: z.boolean().optional(),
     configureObo: z.boolean().optional(),
     trustCheckbox: z
@@ -4288,6 +4315,7 @@ export const interfaceSchema = z
           use: z.boolean().optional(),
           create: z.boolean().optional(),
           share: z.boolean().optional(),
+          shareGroups: z.boolean().optional(),
           public: z.boolean().optional(),
         }),
       ])
@@ -4312,6 +4340,7 @@ export const interfaceSchema = z
           use: z.boolean().optional(),
           create: z.boolean().optional(),
           share: z.boolean().optional(),
+          shareGroups: z.boolean().optional(),
           public: z.boolean().optional(),
         }),
       ])
@@ -4399,6 +4428,7 @@ export const interfaceSchema = z
         use: z.boolean().optional(),
         create: z.boolean().optional(),
         share: z.boolean().optional(),
+        shareGroups: z.boolean().optional(),
         public: z.boolean().optional(),
       })
       .optional(),
@@ -4416,6 +4446,7 @@ export const interfaceSchema = z
           use: z.boolean().optional(),
           create: z.boolean().optional(),
           share: z.boolean().optional(),
+          shareGroups: z.boolean().optional(),
           public: z.boolean().optional(),
           defaultActiveOnShare: z.boolean().optional(),
         }),
@@ -5842,6 +5873,24 @@ export const persistenceConfigSchema = z
 export const DEFAULT_CONFIG_CACHE_MAX_BYTES = 16 * 1024 * 1024;
 export const DEFAULT_CONFIG_CACHE_MAX_ENTRIES = 1000;
 
+export const serverReadinessChecksSchema = z
+  .object({
+    redis: z.boolean().default(true),
+    oidc: z.boolean().default(false),
+  })
+  .strict();
+
+const serverConfigSchema = z
+  .object({
+    readiness: z
+      .object({ checks: serverReadinessChecksSchema.default({ redis: true, oidc: false }) })
+      .strict()
+      .default({ checks: { redis: true, oidc: false } }),
+  })
+  .strict()
+  .default({ readiness: { checks: { redis: true, oidc: false } } });
+
+export type TServerReadinessChecks = z.infer<typeof serverReadinessChecksSchema>;
 const localCacheLimits = z
   .object({
     maxBytes: z
@@ -5918,10 +5967,38 @@ export const meiliRetentionSchema = z
   })
   .strict();
 
+export const DEFAULT_SEARCH_STARTUP_RETRY_MAX_MS = 60_000;
+
+export const protectedSearchPoolSchema = z
+  .object({
+    max: z.number().int().min(1).max(100).default(6),
+    maxWaiting: z.number().int().min(1).max(1_000).default(24),
+    acquireTimeoutMs: z.number().int().min(1).max(2_147_483_647).default(2_000),
+    queryTimeoutMs: z.number().int().min(1).max(2_147_483_647).default(10_000),
+    idleTimeoutMs: z.number().int().min(1).max(2_147_483_647).default(5_000),
+  })
+  .strict();
+
 export const configSchema = z.object({
   sessionHandoff: z.boolean().default(false),
+  protectedSearch: z
+    .object({
+      enabled: z.boolean().default(false),
+      intervalMs: z.number().int().min(1_000).max(3_600_000).default(15_000),
+      batchSize: z.number().int().min(1).max(100).default(8),
+      startupRetryMaxMs: z
+        .number()
+        .int()
+        .min(1_000)
+        .max(3_600_000)
+        .default(DEFAULT_SEARCH_STARTUP_RETRY_MAX_MS),
+      pool: protectedSearchPoolSchema.optional(),
+    })
+    .strict()
+    .optional(),
   persistence: persistenceConfigSchema,
   version: z.string(),
+  server: serverConfigSchema,
   telemetry: telemetrySchema.optional(),
   clientLimits: clientLimitsSchema.optional(),
   twoFactor: z
@@ -7027,6 +7104,8 @@ export enum ErrorTypes {
    * A manual compaction the graph could not attempt; `reason` says why
    */
   COMPACTION_SKIPPED = 'compaction_skipped',
+  SESSION_RUN_BUDGET_EXHAUSTED = 'session_run_budget_exhausted',
+  SESSION_RUN_BUDGET_UNAVAILABLE = 'session_run_budget_unavailable',
   /**
    * A manual compaction whose summarizer produced nothing; history is untouched
    */
